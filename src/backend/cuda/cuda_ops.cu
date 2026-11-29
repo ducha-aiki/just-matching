@@ -1380,8 +1380,16 @@ __global__ void k_preprocess(const unsigned char* img, const float* taps, int st
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("cuda: " + what); }
 
+// The text of a CUDA error. cudaGetErrorString can return null: CUDA 13.4's static runtime does for
+// cudaErrorInsufficientDriver (a driver older than the runtime), so the name, then the code, stands in.
+std::string error_text(cudaError_t e) {
+  if (const char* s = cudaGetErrorString(e)) return s;
+  if (const char* s = cudaGetErrorName(e)) return s;
+  return "error " + std::to_string(static_cast<int>(e));
+}
+
 void check(cudaError_t status, const char* what) {
-  if (status != cudaSuccess) fail(std::string(what) + ": " + cudaGetErrorString(status));
+  if (status != cudaSuccess) fail(std::string(what) + ": " + error_text(status));
 }
 #define JMT_CUDA_CHECK(call) check((call), #call)
 
