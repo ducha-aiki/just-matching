@@ -32,10 +32,10 @@ predicted points agree within 0.0004 px. How to check this yourself, with the co
 Per pair at full settings (512 px, 9 layers, 2048 keypoints per image), against the original under
 PyTorch on the same GPU:
 
-| | jmt FP32 | PyTorch FP32 | jmt FP16 | PyTorch FP16 | describe per image, jmt FP32 / FP16 |
-|---|---|---|---|---|---|
-| M5 Pro, Metal | 0.31 s | 0.38 s | 0.105 s | 0.16 s | 31 / 13 ms |
-| RTX 2070 Max-Q laptop, CUDA | 0.42 s | 0.63 s | 0.14 s | 0.21 s | 54 / 18 ms |
+| | jmt FP32 | pairs/s | PyTorch FP32 | pairs/s | jmt FP16 | pairs/s | PyTorch FP16 | pairs/s | describe per image, jmt FP32 / FP16 | images/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| M5 Pro, Metal | 0.31 s | 3.2 | 0.38 s | 2.6 | 0.105 s | 9.5 | 0.16 s | 6.2 | 31 / 13 ms | 32 / 77 |
+| RTX 2070 Max-Q laptop, CUDA | 0.42 s | 2.4 | 0.63 s | 1.6 | 0.14 s | 7.1 | 0.21 s | 4.8 | 54 / 18 ms | 19 / 56 |
 
 WebGPU (Dawn natively, Chrome in the browser) on the M5 Pro: see PLAN.md, M6. Covisibility levels 1 and 2
 (which pairs to match, from the features alone) and the shortlist are in; level 3 is FlexGlue's own score,
