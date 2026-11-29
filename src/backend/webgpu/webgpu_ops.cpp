@@ -55,7 +55,11 @@ constexpr uint32_t kThreads = 256;       // threads per group of the 1-D kernels
 constexpr uint32_t kMaxGroupsX = 65535;  // WebGPU's guaranteed groups per dimension
 constexpr uint64_t kSlotBytes = 256;     // one dispatch's scalars; minUniformBufferOffsetAlignment at most
 constexpr uint32_t kSlotWords = kSlotBytes / 4;
-constexpr uint32_t kSlots = 4096;        // dispatches per submission before a flush
+// Dispatches per submission before a flush. Windows resets the GPU (TDR, DXGI_ERROR_DEVICE_HUNG) when one
+// submission runs past about 2 s: a FlexGlue pair is some 800 dispatches, 5 s on an RTX 2070 through D3D12 in
+// FP32, and went as one submission at 4096 (256 still failed, 64 held). 16 keep a submission well under that on
+// a slower GPU too, and cost nothing measurable there: the error scopes are popped without waiting.
+constexpr uint32_t kSlots = 16;
 constexpr int kReadoutCells = 8192;      // cells per query that k_readout holds (128 threads x 64)
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("webgpu: " + what); }
