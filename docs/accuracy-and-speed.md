@@ -16,17 +16,17 @@ Milliseconds per pair, 2048 keypoints per image, best of 8 runs; fixed depth (9 
 defaults on three pairs (consecutive views, a large change of scale, different places), which stop after 7, 7
 and 4 layers:
 
-| | Metal FP32 | Metal FP16 | WebGPU FP32 | WebGPU FP16 | CPU | PyTorch MPS FP32 | PyTorch MPS FP16 |
-|---|---|---|---|---|---|---|---|
-| Fixed depth | 48 | 16 | 69 | 47 | 900 | 75 | 60 |
-| Adaptive | 23 to 38 | 10 to 16 | 32 to 52 | 22 to 37 | 333 to 561 | 36 to 80 | 31 to 69 |
+| | Metal FP32 | pairs/s | Metal FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CPU | pairs/s | PyTorch MPS FP32 | pairs/s | PyTorch MPS FP16 | pairs/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Fixed depth | 48 | 21 | 16 | 63 | 69 | 14 | 47 | 21 | 900 | 1.1 | 75 | 13 | 60 | 17 |
+| Adaptive | 23 to 38 | 26 to 43 | 10 to 16 | 63 to 100 | 32 to 52 | 19 to 31 | 22 to 37 | 27 to 45 | 333 to 561 | 1.8 to 3.0 | 36 to 80 | 13 to 28 | 31 to 69 | 14 to 32 |
 
 On an M5 Pro (macOS 26). On an RTX 2070 Max-Q laptop:
 
-| | CUDA FP32 | CUDA FP16 | PyTorch CUDA FP32 | PyTorch CUDA FP16 |
-|---|---|---|---|---|
-| Fixed depth | 54 to 58 | 18 | 95 to 99 | 94 to 98 |
-| Adaptive | 23 to 40 | 9 to 15 | 40 to 74 | 44 to 74 |
+| | CUDA FP32 | pairs/s | CUDA FP16 | pairs/s | PyTorch CUDA FP32 | pairs/s | PyTorch CUDA FP16 | pairs/s |
+|---|---|---|---|---|---|---|---|---|
+| Fixed depth | 54 to 58 | 17 to 19 | 18 | 56 | 95 to 99 | 10 to 11 | 94 to 98 | 10 to 11 |
+| Adaptive | 23 to 40 | 25 to 43 | 9 to 15 | 67 to 111 | 40 to 74 | 14 to 25 | 44 to 74 | 14 to 23 |
 
 In Chrome on the M5 Pro, a pair of the demo's sample set takes 71 ms in FP32 and 49 ms in FP16 at fixed depth,
 38 and 28 ms with the adaptive defaults (medians). As in the original, stopping early on images of different
@@ -38,9 +38,9 @@ Metal, WebGPU and CUDA in FP32, scores within 6e-4 (its one head of 96 channels 
 own float32 scores drift by 2.6e-4 from float64); FP16 keeps 99 % of the matches. Milliseconds per pair, LaMAR
 pair, adaptive defaults:
 
-| CPU (M5 Pro) | Metal FP32 | Metal FP16 | WebGPU FP32 | WebGPU FP16 | CUDA FP32 | CUDA FP16 |
-|---|---|---|---|---|---|---|
-| 167 | 19 | 10 | 20 | 16 | 28 | 14 |
+| CPU (M5 Pro) | pairs/s | Metal FP32 | pairs/s | Metal FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CUDA FP32 | pairs/s | CUDA FP16 | pairs/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 167 | 6.0 | 19 | 53 | 10 | 100 | 20 | 50 | 16 | 63 | 28 | 36 | 14 | 71 |
 
 CUDA on the RTX 2070 Max-Q, the rest on the M5 Pro (WebGPU natively, through Dawn). In Chrome on the M5 Pro a pair
 of the demo's sample set takes 23 ms in FP32 and 19 ms in FP16.
@@ -107,24 +107,24 @@ per image; best of 8 runs. "Describe" is per image, from 8-bit pixels in host me
 
 On an M5 Pro (macOS 26), against the original under PyTorch (MPS) on the same GPU:
 
-| Size, layers | Metal FP32 | PyTorch FP32 | Metal FP16 | PyTorch FP16 | WebGPU FP32 | WebGPU FP16 | CPU |
-|---|---|---|---|---|---|---|---|
-| 512, 9 | 314 | 376 | 105 | 157 | 478 | 313 | 7200 |
-| 512, 5 | 180 | 215 | 62 | 92 | 271 | 178 | 4300 |
-| 384, 9 | 140 | 167 | 48 | 82 | 209 | 139 | 2500 |
-| 384, 5 | 82 | | 29 | | 121 | 81 | 1400 |
-| Describe, 512 | 31 | 39 | 13 | 39 | 46 | 30 | 410 |
-| Describe, 384 | 19 | 23 | 8 | 23 | 28 | 18 | 270 |
+| Size, layers | Metal FP32 | pairs/s | PyTorch FP32 | pairs/s | Metal FP16 | pairs/s | PyTorch FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CPU | pairs/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 512, 9 | 314 | 3.2 | 376 | 2.7 | 105 | 9.5 | 157 | 6.4 | 478 | 2.1 | 313 | 3.2 | 7200 | 0.14 |
+| 512, 5 | 180 | 5.6 | 215 | 4.7 | 62 | 16 | 92 | 11 | 271 | 3.7 | 178 | 5.6 | 4300 | 0.23 |
+| 384, 9 | 140 | 7.1 | 167 | 6.0 | 48 | 21 | 82 | 12 | 209 | 4.8 | 139 | 7.2 | 2500 | 0.40 |
+| 384, 5 | 82 | 12 | | | 29 | 34 | | | 121 | 8.3 | 81 | 12 | 1400 | 0.71 |
+| Describe, 512 | 31 | 32 images/s | 39 | 26 images/s | 13 | 77 images/s | 39 | 26 images/s | 46 | 22 images/s | 30 | 33 images/s | 410 | 2.4 images/s |
+| Describe, 384 | 19 | 53 images/s | 23 | 43 images/s | 8 | 125 images/s | 23 | 43 images/s | 28 | 36 images/s | 18 | 56 images/s | 270 | 3.7 images/s |
 
 On an RTX 2070 Max-Q laptop (CUDA 13.2, PyTorch 2.15):
 
-| Size, layers | CUDA FP32 | PyTorch FP32 | CUDA FP16 | PyTorch FP16 |
-|---|---|---|---|---|
-| 512, 9 | 417 | 629 | 141 | 207 |
-| 512, 5 | 245 | 360 | 83 | 121 |
-| 384, 9 | 190 | 249 | 54 | 97 |
-| Describe, 512 | 54 | 54 | 18 | 54 |
-| Describe, 384 | 40 | 31 | 14 | 31 |
+| Size, layers | CUDA FP32 | pairs/s | PyTorch FP32 | pairs/s | CUDA FP16 | pairs/s | PyTorch FP16 | pairs/s |
+|---|---|---|---|---|---|---|---|---|
+| 512, 9 | 417 | 2.4 | 629 | 1.6 | 141 | 7.1 | 207 | 4.8 |
+| 512, 5 | 245 | 4.1 | 360 | 2.8 | 83 | 12 | 121 | 8.3 |
+| 384, 9 | 190 | 5.3 | 249 | 4.0 | 54 | 19 | 97 | 10 |
+| Describe, 512 | 54 | 19 images/s | 54 | 19 images/s | 18 | 56 images/s | 54 | 19 images/s |
+| Describe, 384 | 40 | 25 images/s | 31 | 32 images/s | 14 | 71 images/s | 31 | 32 images/s |
 
 WebGPU is native Dawn; in Chrome on the same M5 Pro a pair takes 500 ms in FP32 and 335 ms in FP16 at 512 px and
 9 layers, about 140 and 95 ms at 384 px and 5 layers. WebGPU has no matrix instructions yet, which is most of its gap
