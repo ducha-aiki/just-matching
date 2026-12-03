@@ -5,13 +5,13 @@
 // Values are converted to float when read; arithmetic and accumulation are float32 in both modes. The
 // logits of the read-out and of attention are float in both modes.
 //
-// Matrix products: one kernel, k_gemm, serves the linear layers, the convolutions (on patches) and the
-// logits of the read-out. A block computes a tile of the output from tiles of both operands held in
-// shared memory, so every operand value is read from device memory once per tile instead of once per
-// thread. Operands are addressed with strides, so the search tokens of the read-out are used where they
-// are, without a copy. Bias, activation and residual are applied to the tile before it is stored
-// (Ops::linear_fused). FP16 mode runs the products on the tensor cores (k_gemm_tc, through the toolkit's
-// warp matrix interface; no library), with float accumulation.
+// Matrix products: FP16 runs on the tensor cores via direct mma.sync.m16n8k8 + ldmatrix (k_gemm_mma),
+// with double-buffered XOR-swizzled shared memory (64x128x32 for large grids, 64x64x32 for small grids /
+// narrow outputs), 128-bit global loads, compile-time activations, and a direct register epilogue. FP32
+// runs split-FP16 tensor cores (k_gemm_split, pre-splitting static weights into hi+lo half pairs with
+// per-slice IEEE FP32 accumulation), or plain float k_gemm when JMT_CUDA_SPLIT=0. Narrow outputs
+// (cout <= 8) use a coalesced warp dot product (k_matvec). Slices are zero-copy strided views; FlexGlue
+// self-attention and FFN fuse layer_norm_rotary and concat_norm.
 //
 // Attention (k_flash) keeps logits, weights and the product with the values of a tile of queries in
 // registers on the tensor cores and rescales when a row's maximum grows, so there is no logits buffer. In
@@ -49,6 +49,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -643,14 +644,438 @@ __device__ __forceinline__ void split_half2(float a, float b, unsigned* hi, unsi
   const __half2 l = __floats2half2_rn(a - f.x, b - f.y);
   *hi = *reinterpret_cast<const unsigned*>(&h), *lo = *reinterpret_cast<const unsigned*>(&l);
 }
-template <typename T, int W, int MINB, int D>
+
+__device__ __forceinline__ float2 ld2(const __half* p) { return __half22float2(*reinterpret_cast<const __half2*>(p)); }
+__device__ __forceinline__ float2 ld2(const float* p) { return *reinterpret_cast<const float2*>(p); }
+__device__ __forceinline__ void st2(__half* p, float a, float b) { *reinterpret_cast<__half2*>(p) = __floats2half2_rn(a, b); }
+__device__ __forceinline__ void st2(float* p, float a, float b) { *reinterpret_cast<float2*>(p) = make_float2(a, b); }
+
+template <int ACT>
+__device__ __forceinline__ float activate_c(float v) {
+  if constexpr (ACT == kGelu) return 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f));
+  else if constexpr (ACT == kRelu) return fmaxf(v, 0.0f);
+  else return v;
+}
+
+// Direct mma.sync.m16n8k8 + ldmatrix FP16 GEMM (kPlain only, w stored by output: w_in == 1):
+// double-buffered shared memory (one __syncthreads() per K-step), 128-bit (uint4) global loads,
+// conflict-free XOR swizzle for BK=32 (32 KB smem for 128x128) or +8 padding for BK=16 (24 KB smem),
+// L2 CTA swizzling, zero-shared-memory register epilogue with vectorized half2/float2 stores.
+// Limits: cin % BK == 0; x_row, x_batch, w_out, w_batch % 8 == 0; x and w 16-byte aligned.
+template <typename O, int BM, int BN, int BK, int WM, int WN, int ACT>
+__global__ void __launch_bounds__((BM / WM) * (BN / WN) * 32, (BM == 128 && BN == 128 && BK == 32) ? 1 : 2)
+k_gemm_mma(const __half* __restrict__ x, const __half* __restrict__ w, const float* __restrict__ bias, Gemm a,
+           O* __restrict__ out) {
+  constexpr int WR = BM / WM, WC = BN / WN, WARPS = WR * WC, THREADS = WARPS * 32;
+  constexpr int MR = WM / 16, NC = WN / 8;
+  constexpr bool kSwizzle = (BK == 32);
+  constexpr int LD = kSwizzle ? BK : (BK + 8), KV = BK / 8, LDV = LD / 8;
+  constexpr int JX = (BM * KV) / THREADS, JW = (BN * KV) / THREADS;
+  static_assert(MR % 2 == 0 && NC % 4 == 0, "tile dims must align to ldmatrix.x4");
+  static_assert(JX * THREADS == BM * KV && JW * THREADS == BN * KV, "loads must divide evenly among threads");
+  __shared__ __align__(16) __half xs[2][BM * LD];
+  __shared__ __align__(16) __half ws[2][BN * LD];
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wr = warp / WC, wc = warp % WC;
+  const int lrow = lane & 7, lmat = lane >> 3;
+  const int g = lane >> 2, tig = lane & 3;
+  const int row0 = blockIdx.y * BM, o0 = blockIdx.x * BN;
+
+  x += blockIdx.z * a.x_batch;
+  w += blockIdx.z * a.w_batch;
+  out += blockIdx.z * a.o_batch;
+
+  const uint4* xp[JX];
+  const uint4* wp[JW];
+  bool wok[JW];
+  #pragma unroll
+  for (int j = 0; j < JX; ++j) {
+    const int e = tid + j * THREADS, r = e / KV, q = e % KV;
+    xp[j] = reinterpret_cast<const uint4*>(x + static_cast<long long>(min(row0 + r, a.n - 1)) * a.x_row + q * 8);
+  }
+  #pragma unroll
+  for (int j = 0; j < JW; ++j) {
+    const int e = tid + j * THREADS, o = e / KV, q = e % KV;
+    wok[j] = (o0 + o) < a.cout;
+    wp[j] = reinterpret_cast<const uint4*>(w + static_cast<long long>(wok[j] ? o0 + o : 0) * a.w_out + q * 8);
+  }
+
+  uint4 xr[JX], wr_reg[JW];
+  auto fetch = [&]() {
+    #pragma unroll
+    for (int j = 0; j < JX; ++j) {
+      xr[j] = *xp[j];
+      xp[j] += KV;
+    }
+    #pragma unroll
+    for (int j = 0; j < JW; ++j) {
+      wr_reg[j] = wok[j] ? *wp[j] : make_uint4(0, 0, 0, 0);
+      wp[j] += KV;
+    }
+  };
+  auto stash = [&](int buf) {
+    uint4* xsv = reinterpret_cast<uint4*>(xs[buf]);
+    uint4* wsv = reinterpret_cast<uint4*>(ws[buf]);
+    #pragma unroll
+    for (int j = 0; j < JX; ++j) {
+      const int e = tid + j * THREADS, r = e / KV, q = e % KV;
+      const int sq = kSwizzle ? (q ^ ((r >> 1) & 3)) : q;
+      xsv[r * LDV + sq] = xr[j];
+    }
+    #pragma unroll
+    for (int j = 0; j < JW; ++j) {
+      const int e = tid + j * THREADS, o = e / KV, q = e % KV;
+      const int sq = kSwizzle ? (q ^ ((o >> 1) & 3)) : q;
+      wsv[o * LDV + sq] = wr_reg[j];
+    }
+  };
+
+  float acc[MR][NC][4];
+  #pragma unroll
+  for (int mr = 0; mr < MR; ++mr)
+    #pragma unroll
+    for (int nc = 0; nc < NC; ++nc) acc[mr][nc][0] = acc[mr][nc][1] = acc[mr][nc][2] = acc[mr][nc][3] = 0.0f;
+
+  fetch();
+  stash(0);
+  __syncthreads();
+  const int steps = a.cin / BK;
+  for (int step = 0; step < steps; ++step) {
+    const int buf = step & 1;
+    if (step + 1 < steps) fetch();
+    #pragma unroll
+    for (int kk = 0; kk < BK; kk += 8) {
+      const int kq = kk >> 3;
+      const int k_off = kSwizzle ? ((kq ^ ((lrow >> 1) & 3)) << 3) : kk;
+      unsigned af[MR][2];
+      #pragma unroll
+      for (int mr = 0; mr < MR; mr += 2) {
+        unsigned tmp[4];
+        ldsm_x4(tmp, &xs[buf][(wr * WM + mr * 16 + lmat * 8 + lrow) * LD + k_off]);
+        af[mr][0] = tmp[0];
+        af[mr][1] = tmp[1];
+        af[mr + 1][0] = tmp[2];
+        af[mr + 1][1] = tmp[3];
+      }
+      unsigned bf[NC];
+      #pragma unroll
+      for (int nc = 0; nc < NC; nc += 4)
+        ldsm_x4(bf + nc, &ws[buf][(wc * WN + nc * 8 + lmat * 8 + lrow) * LD + k_off]);
+      #pragma unroll
+      for (int mr = 0; mr < MR; ++mr)
+        #pragma unroll
+        for (int nc = 0; nc < NC; ++nc) mma16816(acc[mr][nc], af[mr][0], af[mr][1], bf[nc]);
+    }
+    if (step + 1 < steps) {
+      stash(buf ^ 1);
+      __syncthreads();
+    }
+  }
+
+  // Register epilogue: bias, scale, activation, residual, vectorized half2 / float2 store.
+  float b0[NC], b1[NC];
+  #pragma unroll
+  for (int nc = 0; nc < NC; ++nc) {
+    const int col = o0 + wc * WN + nc * 8 + 2 * tig;
+    b0[nc] = (bias && col < a.cout) ? bias[col] : 0.0f;
+    b1[nc] = (bias && col + 1 < a.cout) ? bias[col + 1] : 0.0f;
+  }
+  const O* res = a.residual ? static_cast<const O*>(a.residual) + blockIdx.z * a.o_batch : nullptr;
+  const bool vec2 = (a.o_row & 1) == 0 && (a.o_batch & 1) == 0;
+  const float scale = a.scale;
+  #pragma unroll
+  for (int mr = 0; mr < MR; ++mr) {
+    const int r_lo = row0 + wr * WM + mr * 16 + g;
+    const int r_hi = r_lo + 8;
+    #pragma unroll
+    for (int nc = 0; nc < NC; ++nc) {
+      const int col = o0 + wc * WN + nc * 8 + 2 * tig;
+      if (col >= a.cout) continue;
+      const bool pair = vec2 && (col + 1 < a.cout);
+      if (r_lo < a.n) {
+        float v0 = activate_c<ACT>(acc[mr][nc][0] * scale + b0[nc]);
+        float v1 = activate_c<ACT>(acc[mr][nc][1] * scale + b1[nc]);
+        const long long idx = static_cast<long long>(r_lo) * a.o_row + col;
+        if (pair) {
+          if (res) {
+            const float2 rv = ld2(res + idx);
+            v0 += rv.x, v1 += rv.y;
+          }
+          st2(out + idx, v0, v1);
+        } else {
+          if (res) v0 += ld(res[idx]);
+          st(out + idx, v0);
+          if (col + 1 < a.cout) {
+            if (res) v1 += ld(res[idx + 1]);
+            st(out + idx + 1, v1);
+          }
+        }
+      }
+      if (r_hi < a.n) {
+        float v2 = activate_c<ACT>(acc[mr][nc][2] * scale + b0[nc]);
+        float v3 = activate_c<ACT>(acc[mr][nc][3] * scale + b1[nc]);
+        const long long idx = static_cast<long long>(r_hi) * a.o_row + col;
+        if (pair) {
+          if (res) {
+            const float2 rv = ld2(res + idx);
+            v2 += rv.x, v3 += rv.y;
+          }
+          st2(out + idx, v2, v3);
+        } else {
+          if (res) v2 += ld(res[idx]);
+          st(out + idx, v2);
+          if (col + 1 < a.cout) {
+            if (res) v3 += ld(res[idx + 1]);
+            st(out + idx + 1, v3);
+          }
+        }
+      }
+    }
+  }
+}
+
+// FP32 Split-FP16 Tensor Core GEMM (kPlain only, w_in == 1):
+// Splits operands into x = x_hi + x_lo and w = w_hi + w_lo (22-bit mantissa precision), executing
+// 3 HMMA ops per k=8 slice into an 8-register temp accumulator flushed to IEEE FP32 (avoids Turing HMMA
+// truncation drift while running FADD in parallel on CUDA cores). BK=32 uses conflict-free XOR swizzle
+// (24 KB smem for 64x128 -> 2 blocks/SM, 16 KB for 64x64 -> 4 blocks/SM); BK=16 uses +8 padding.
+template <bool PRE_SPLIT, int BM, int BN, int BK, int WM, int WN, int ACT>
+__global__ void __launch_bounds__((BM / WM) * (BN / WN) * 32, 2)
+k_gemm_split(const float* __restrict__ x, const void* __restrict__ w_raw, long long w_lo_off,
+             const float* __restrict__ bias, Gemm a, float* __restrict__ out) {
+  constexpr bool kSwizzle = (BK == 32);
+  constexpr int LD = kSwizzle ? BK : (BK + 8);
+  constexpr int WR = BM / WM, WC = BN / WN, WARPS = WR * WC, THREADS = WARPS * 32;
+  constexpr int MR = WM / 16, NC = WN / 8;
+  constexpr int KF = BK / 4;   // float4s per row of BK floats
+  constexpr int KH = BK / 8;   // uint4s per row of BK halves
+  constexpr int LDV = LD / 8;
+  constexpr int JX = (BM * KF) / THREADS;
+  constexpr int JW = PRE_SPLIT ? (BN * KH) / THREADS : (BN * KF) / THREADS;
+  static_assert(MR % 2 == 0 && NC == 4, "tile dims must align to ldmatrix.x4");
+  static_assert(JX * THREADS == BM * KF, "x loads divide evenly");
+  static_assert(JW * THREADS == (PRE_SPLIT ? BN * KH : BN * KF), "w loads divide evenly");
+  __shared__ __align__(16) __half xs[2][BM * LD];
+  __shared__ __align__(16) __half ws[2][BN * LD];
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wr = warp / WC, wc = warp % WC;
+  const int lrow = lane & 7, lmat = lane >> 3;
+  const int g = lane >> 2, tig = lane & 3;
+  const int row0 = blockIdx.y * BM, o0 = blockIdx.x * BN;
+
+  x += blockIdx.z * a.x_batch;
+  out += blockIdx.z * a.o_batch;
+
+  const float4* xp[JX];
+  #pragma unroll
+  for (int j = 0; j < JX; ++j) {
+    const int e = tid + j * THREADS, r = e / KF, q = e % KF;
+    xp[j] = reinterpret_cast<const float4*>(x + static_cast<long long>(min(row0 + r, a.n - 1)) * a.x_row + q * 4);
+  }
+
+  const uint4* whi_p[PRE_SPLIT ? JW : 1];
+  const uint4* wlo_p[PRE_SPLIT ? JW : 1];
+  const float4* wf_p[PRE_SPLIT ? 1 : JW];
+  bool wok[JW];
+  if constexpr (PRE_SPLIT) {
+    const __half* whi_base = static_cast<const __half*>(w_raw) + blockIdx.z * a.w_batch;
+    const __half* wlo_base = whi_base + w_lo_off;
+    #pragma unroll
+    for (int j = 0; j < JW; ++j) {
+      const int e = tid + j * THREADS, o = e / KH, q = e % KH;
+      wok[j] = (o0 + o) < a.cout;
+      const long long off = static_cast<long long>(wok[j] ? o0 + o : 0) * a.w_out + q * 8;
+      whi_p[j] = reinterpret_cast<const uint4*>(whi_base + off);
+      wlo_p[j] = reinterpret_cast<const uint4*>(wlo_base + off);
+    }
+  } else {
+    const float* wf_base = static_cast<const float*>(w_raw) + blockIdx.z * a.w_batch;
+    #pragma unroll
+    for (int j = 0; j < JW; ++j) {
+      const int e = tid + j * THREADS, o = e / KF, q = e % KF;
+      wok[j] = (o0 + o) < a.cout;
+      wf_p[j] = reinterpret_cast<const float4*>(wf_base + static_cast<long long>(wok[j] ? o0 + o : 0) * a.w_out + q * 4);
+    }
+  }
+
+  float4 xr[JX];
+  uint4 whi_r[PRE_SPLIT ? JW : 1], wlo_r[PRE_SPLIT ? JW : 1];
+  float4 wf_r[PRE_SPLIT ? 1 : JW];
+
+  auto fetch = [&]() {
+    #pragma unroll
+    for (int j = 0; j < JX; ++j) {
+      xr[j] = *xp[j];
+      xp[j] += KF;
+    }
+    if constexpr (PRE_SPLIT) {
+      #pragma unroll
+      for (int j = 0; j < JW; ++j) {
+        whi_r[j] = wok[j] ? *whi_p[j] : make_uint4(0, 0, 0, 0);
+        wlo_r[j] = wok[j] ? *wlo_p[j] : make_uint4(0, 0, 0, 0);
+        whi_p[j] += KH;
+        wlo_p[j] += KH;
+      }
+    } else {
+      #pragma unroll
+      for (int j = 0; j < JW; ++j) {
+        wf_r[j] = wok[j] ? *wf_p[j] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        wf_p[j] += KF;
+      }
+    }
+  };
+  auto stash = [&]() {
+    #pragma unroll
+    for (int j = 0; j < JX; ++j) {
+      const int e = tid + j * THREADS, r = e / KF, qf = e % KF;
+      uint2 hi, lo;
+      split_half2(xr[j].x, xr[j].y, &hi.x, &lo.x);
+      split_half2(xr[j].z, xr[j].w, &hi.y, &lo.y);
+      const int sq = kSwizzle ? ((qf >> 1) ^ ((r >> 1) & 3)) : (qf >> 1);
+      const int at = r * LD + sq * 8 + (qf & 1) * 4;
+      *reinterpret_cast<uint2*>(&xs[0][at]) = hi;
+      *reinterpret_cast<uint2*>(&xs[1][at]) = lo;
+    }
+    if constexpr (PRE_SPLIT) {
+      uint4* w0 = reinterpret_cast<uint4*>(ws[0]);
+      uint4* w1 = reinterpret_cast<uint4*>(ws[1]);
+      #pragma unroll
+      for (int j = 0; j < JW; ++j) {
+        const int e = tid + j * THREADS, o = e / KH, q = e % KH;
+        const int sq = kSwizzle ? (q ^ ((o >> 1) & 3)) : q;
+        w0[o * LDV + sq] = whi_r[j];
+        w1[o * LDV + sq] = wlo_r[j];
+      }
+    } else {
+      #pragma unroll
+      for (int j = 0; j < JW; ++j) {
+        const int e = tid + j * THREADS, o = e / KF, qf = e % KF;
+        uint2 hi, lo;
+        split_half2(wf_r[j].x, wf_r[j].y, &hi.x, &lo.x);
+        split_half2(wf_r[j].z, wf_r[j].w, &hi.y, &lo.y);
+        const int sq = kSwizzle ? ((qf >> 1) ^ ((o >> 1) & 3)) : (qf >> 1);
+        const int at = o * LD + sq * 8 + (qf & 1) * 4;
+        *reinterpret_cast<uint2*>(&ws[0][at]) = hi;
+        *reinterpret_cast<uint2*>(&ws[1][at]) = lo;
+      }
+    }
+  };
+
+  float acc[MR][NC][4];
+  #pragma unroll
+  for (int mr = 0; mr < MR; ++mr)
+    #pragma unroll
+    for (int nc = 0; nc < NC; ++nc) acc[mr][nc][0] = acc[mr][nc][1] = acc[mr][nc][2] = acc[mr][nc][3] = 0.0f;
+
+  fetch();
+  const int steps = a.cin / BK;
+  for (int step = 0; step < steps; ++step) {
+    stash();
+    __syncthreads();
+    if (step + 1 < steps) fetch();
+    #pragma unroll 1
+    for (int kk = 0; kk < BK; kk += 8) {
+      const int k_off = kSwizzle ? (((kk >> 3) ^ ((lrow >> 1) & 3)) << 3) : kk;
+      unsigned bf[2][NC];
+      #pragma unroll
+      for (int t = 0; t < 2; ++t)
+        ldsm_x4(bf[t], &ws[t][(wc * WN + lmat * 8 + lrow) * LD + k_off]);
+      #pragma unroll
+      for (int mr = 0; mr < MR; mr += 2) {
+        unsigned a0[4], a1[4];
+        ldsm_x4(a0, &xs[0][(wr * WM + mr * 16 + lmat * 8 + lrow) * LD + k_off]);
+        ldsm_x4(a1, &xs[1][(wr * WM + mr * 16 + lmat * 8 + lrow) * LD + k_off]);
+        #pragma unroll
+        for (int nc = 0; nc < NC; ++nc) {
+          float p0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          float p1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          mma16816(p0, a1[0], a1[1], bf[0][nc]);
+          mma16816(p1, a1[2], a1[3], bf[0][nc]);
+          mma16816(p0, a0[0], a0[1], bf[1][nc]);
+          mma16816(p1, a0[2], a0[3], bf[1][nc]);
+          mma16816(p0, a0[0], a0[1], bf[0][nc]);
+          mma16816(p1, a0[2], a0[3], bf[0][nc]);
+          #pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            acc[mr][nc][i] += p0[i];
+            acc[mr + 1][nc][i] += p1[i];
+          }
+        }
+      }
+    }
+    if (step + 1 < steps) __syncthreads();
+  }
+
+  float b0[NC], b1[NC];
+  #pragma unroll
+  for (int nc = 0; nc < NC; ++nc) {
+    const int col = o0 + wc * WN + nc * 8 + 2 * tig;
+    b0[nc] = (bias && col < a.cout) ? bias[col] : 0.0f;
+    b1[nc] = (bias && col + 1 < a.cout) ? bias[col + 1] : 0.0f;
+  }
+  const float* res = a.residual ? static_cast<const float*>(a.residual) + blockIdx.z * a.o_batch : nullptr;
+  const bool vec2 = (a.o_row & 1) == 0 && (a.o_batch & 1) == 0;
+  const float scale = a.scale;
+  #pragma unroll
+  for (int mr = 0; mr < MR; ++mr) {
+    const int r_lo = row0 + wr * WM + mr * 16 + g;
+    const int r_hi = r_lo + 8;
+    #pragma unroll
+    for (int nc = 0; nc < NC; ++nc) {
+      const int col = o0 + wc * WN + nc * 8 + 2 * tig;
+      if (col >= a.cout) continue;
+      const bool pair = vec2 && (col + 1 < a.cout);
+      if (r_lo < a.n) {
+        float v0 = activate_c<ACT>(acc[mr][nc][0] * scale + b0[nc]);
+        float v1 = activate_c<ACT>(acc[mr][nc][1] * scale + b1[nc]);
+        const long long idx = static_cast<long long>(r_lo) * a.o_row + col;
+        if (pair) {
+          if (res) {
+            const float2 rv = ld2(res + idx);
+            v0 += rv.x, v1 += rv.y;
+          }
+          st2(out + idx, v0, v1);
+        } else {
+          if (res) v0 += res[idx];
+          out[idx] = v0;
+          if (col + 1 < a.cout) {
+            if (res) v1 += res[idx + 1];
+            out[idx + 1] = v1;
+          }
+        }
+      }
+      if (r_hi < a.n) {
+        float v2 = activate_c<ACT>(acc[mr][nc][2] * scale + b0[nc]);
+        float v3 = activate_c<ACT>(acc[mr][nc][3] * scale + b1[nc]);
+        const long long idx = static_cast<long long>(r_hi) * a.o_row + col;
+        if (pair) {
+          if (res) {
+            const float2 rv = ld2(res + idx);
+            v2 += rv.x, v3 += rv.y;
+          }
+          st2(out + idx, v2, v3);
+        } else {
+          if (res) v2 += res[idx];
+          out[idx] = v2;
+          if (col + 1 < a.cout) {
+            if (res) v3 += res[idx + 1];
+            out[idx + 1] = v3;
+          }
+        }
+      }
+    }
+  }
+}
+template <typename T, int W, int MINB, int D, int NT_OVERRIDE = 0>
 __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, const T* v, int P, int S, int q_row,
                                                         int k_row, int v_row, int o_row, T* out) {
   constexpr bool kSplit = std::is_same<T, float>::value;
   constexpr int TERMS = kSplit ? 2 : 1;  // half tiles per operand: hi (and lo)
   static_assert(D == 64 || D == 96, "64 or 96 channels per head");
   // Token tiles of 8 per step: half as many with 96 channels, which keeps shared memory under 48 KB.
-  constexpr int NT = (kSplit ? 4 : 8) / (D == 64 ? 1 : 2);
+  constexpr int NT = NT_OVERRIDE ? NT_OVERRIDE : ((kSplit ? 4 : 8) / (D == 64 ? 1 : 2));
   constexpr int DK = D / 8, DQ = D / 32;  // k-slices (and output tiles) of 8 dims; ldmatrix x4 loads per row
   constexpr int KT = NT * 8, LD = D + 8, THREADS = W * 32, VL = 16 / sizeof(T);  // VL: values per 16-byte load
   constexpr int ROW = D / VL, TOTAL = KT * ROW;           // 16-byte loads per token and per tile
@@ -722,23 +1147,26 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
   for (int step = 0; step < steps; ++step) {
     const int buf = step & 1, s0 = step * KT;
     if (step + 1 < steps) fetch(s0 + KT);
-    // Logits: c[nt] covers tokens nt * 8 ... + 7.
+    // Logits: c[nt] covers tokens nt * 8 ... + 7. Pipeline ldsm_x4 per d4 (4 slices) to cut register pressure.
     float c[NT][4];
     #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
       c[nt][0] = c[nt][1] = c[nt][2] = c[nt][3] = 0.0f;
-      unsigned kb[TERMS][DK];
       #pragma unroll
-      for (int t = 0; t < TERMS; ++t)
+      for (int d4 = 0; d4 < DQ; ++d4) {
+        unsigned kb[TERMS][4];
         #pragma unroll
-        for (int d4 = 0; d4 < DQ; ++d4) ldsm_x4(kb[t] + 4 * d4, ks[buf][t] + (nt * 8 + lrow) * LD + 32 * d4 + lmat * 8);
-      #pragma unroll
-      for (int kk = 0; kk < DK; ++kk) {
-        if constexpr (kSplit) {  // the small terms first
-          mma16816(c[nt], qa[1][kk][0], qa[1][kk][1], kb[0][kk]);
-          mma16816(c[nt], qa[0][kk][0], qa[0][kk][1], kb[1][kk]);
+        for (int t = 0; t < TERMS; ++t)
+          ldsm_x4(kb[t], ks[buf][t] + (nt * 8 + lrow) * LD + 32 * d4 + lmat * 8);
+        #pragma unroll
+        for (int k4 = 0; k4 < 4; ++k4) {
+          const int kk = 4 * d4 + k4;
+          if constexpr (kSplit) {  // the small terms first
+            mma16816(c[nt], qa[1][kk][0], qa[1][kk][1], kb[0][k4]);
+            mma16816(c[nt], qa[0][kk][0], qa[0][kk][1], kb[1][k4]);
+          }
+          mma16816(c[nt], qa[0][kk][0], qa[0][kk][1], kb[0][k4]);
         }
-        mma16816(c[nt], qa[0][kk][0], qa[0][kk][1], kb[0][kk]);
       }
     }
     if (s0 + KT > S) {
@@ -758,25 +1186,29 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
       m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
       const float t = fmaxf(top[r], m);
       if (t > top[r]) {
-        const float shrink = exp2f((top[r] - t) * kScale);  // 0 on the first step
-        sum[r] *= shrink;
-        #pragma unroll
-        for (int dt = 0; dt < DK; ++dt) o[dt][2 * r] *= shrink, o[dt][2 * r + 1] *= shrink;
+        if (step > 0) {
+          const float shrink = exp2f((top[r] - t) * kScale);
+          sum[r] *= shrink;
+          #pragma unroll
+          for (int dt = 0; dt < DK; ++dt) o[dt][2 * r] *= shrink, o[dt][2 * r + 1] *= shrink;
+        }
         top[r] = t;
       }
     }
     // Weights, their sums, and the product with the values: the weights of tokens nt * 8 ... + 7 are the
-    // left operand of k-slice nt. Split mode (float) adds the step's products in a fresh accumulator and
-    // that to the outputs with float additions (see the comment above the kernel).
-    float ps[kSplit ? DK : 1][4];
-    if constexpr (kSplit) {
-      #pragma unroll
-      for (int dt = 0; dt < DK; ++dt) ps[dt][0] = ps[dt][1] = ps[dt][2] = ps[dt][3] = 0.0f;
-    }
+    // left operand of k-slice nt. Split mode flushes each 8-token HMMA tile to IEEE FP32 with a 4-register
+    // temporary instead of a full ps[DK][4] array (eliminating register spills at W = 16).
+    const float top_s0 = -top[0] * kScale, top_s1 = -top[1] * kScale;
     #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
-      const float p0 = exp2f((c[nt][0] - top[0]) * kScale), p1 = exp2f((c[nt][1] - top[0]) * kScale);
-      const float p2 = exp2f((c[nt][2] - top[1]) * kScale), p3 = exp2f((c[nt][3] - top[1]) * kScale);
+      float p0, p1, p2, p3;
+      if constexpr (kSplit) {
+        p0 = exp2f((c[nt][0] - top[0]) * kScale), p1 = exp2f((c[nt][1] - top[0]) * kScale);
+        p2 = exp2f((c[nt][2] - top[1]) * kScale), p3 = exp2f((c[nt][3] - top[1]) * kScale);
+      } else {
+        p0 = exp2f(fmaf(c[nt][0], kScale, top_s0)), p1 = exp2f(fmaf(c[nt][1], kScale, top_s0));
+        p2 = exp2f(fmaf(c[nt][2], kScale, top_s1)), p3 = exp2f(fmaf(c[nt][3], kScale, top_s1));
+      }
       sum[0] += p0 + p1, sum[1] += p2 + p3;
       unsigned a[TERMS][2];
       if constexpr (kSplit) {
@@ -784,30 +1216,31 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
       } else {
         a[0][0] = pack_half2(p0, p1), a[0][1] = pack_half2(p2, p3);
       }
-      unsigned vb[TERMS][DK];
       #pragma unroll
-      for (int t = 0; t < TERMS; ++t)
+      for (int d4 = 0; d4 < DQ; ++d4) {
+        unsigned vb[TERMS][4];
         #pragma unroll
-        for (int d4 = 0; d4 < DQ; ++d4) ldsm_x4_t(vb[t] + 4 * d4, vs[buf][t] + (nt * 8 + lrow) * LD + 32 * d4 + lmat * 8);
-      #pragma unroll
-      for (int dt = 0; dt < DK; ++dt) {
-        if constexpr (kSplit) {
-          mma16816(ps[dt], a[1][0], a[1][1], vb[0][dt]);
-          mma16816(ps[dt], a[0][0], a[0][1], vb[1][dt]);
-          mma16816(ps[dt], a[0][0], a[0][1], vb[0][dt]);
-        } else {
-          mma16816(o[dt], a[0][0], a[0][1], vb[0][dt]);
+        for (int t = 0; t < TERMS; ++t)
+          ldsm_x4_t(vb[t], vs[buf][t] + (nt * 8 + lrow) * LD + 32 * d4 + lmat * 8);
+        #pragma unroll
+        for (int k4 = 0; k4 < 4; ++k4) {
+          const int dt = 4 * d4 + k4;
+          if constexpr (kSplit) {
+            float ps[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            mma16816(ps, a[1][0], a[1][1], vb[0][k4]);
+            mma16816(ps, a[0][0], a[0][1], vb[1][k4]);
+            mma16816(ps, a[0][0], a[0][1], vb[0][k4]);
+            o[dt][0] += ps[0], o[dt][1] += ps[1], o[dt][2] += ps[2], o[dt][3] += ps[3];
+          } else {
+            mma16816(o[dt], a[0][0], a[0][1], vb[0][k4]);
+          }
         }
       }
     }
-    if constexpr (kSplit) {
-      #pragma unroll
-      for (int dt = 0; dt < DK; ++dt)
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) o[dt][i] += ps[dt][i];
+    if (step + 1 < steps) {
+      stash(buf ^ 1);
+      __syncthreads();
     }
-    if (step + 1 < steps) stash(buf ^ 1);
-    __syncthreads();
   }
   #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -828,18 +1261,63 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
 // The same product for outputs too few to fill a tile: one thread per output value. w: (cin, cout).
 // Grid: n * cout.
 template <typename R, typename O>
-__global__ void k_linear_small(const R* x, const R* w, const float* bias, int n, int cin, int cout, float scale,
+__global__ void k_linear_small(const R* x, int x_stride, const R* w, const float* bias, int n, int cin, int cout, float scale,
                                int act, const O* residual, O* out) {
   const long long i = thread_index();
   if (i >= static_cast<long long>(n) * cout) return;
   const long long tok = i / cout;
   const int o = static_cast<int>(i % cout);
-  const R* xr = x + tok * cin;
+  const R* xr = x + tok * x_stride;
   float acc = 0.0f;
   for (int k = 0; k < cin; ++k) acc = fmaf(ld(xr[k]), ld(w[static_cast<long long>(k) * cout + o]), acc);
   float v = activate(acc * scale + (bias ? bias[o] : 0.0f), act);
   if (residual) v += ld(residual[i]);
   st(out + i, v);
+}
+
+// Coalesced warp-per-(row, output) dot product for narrow outputs (cout <= 8, e.g. cout = 1 confidence /
+// matchability / covisibility). w is stored (cout, cin); cin and x_stride are multiples of V (16 bytes).
+// Blocks of 256 threads (8 warps). Grid: ceil(n * cout / 8).
+template <typename R, typename O>
+__global__ void k_matvec(const R* x, int x_stride, const R* w, const float* bias, int n, int cin, int cout, float scale,
+                         int act, const O* residual, O* out) {
+  constexpr int V = 16 / sizeof(R);
+  const int lane = threadIdx.x & 31;
+  const long long idx = static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  if (idx >= static_cast<long long>(n) * cout) return;
+  const long long row = idx / cout;
+  const int o = static_cast<int>(idx % cout);
+  const R* xr = x + row * x_stride;
+  const R* wr = w + static_cast<long long>(o) * cin;
+  float acc = 0.0f;
+  for (int k = lane * V; k < cin; k += 32 * V) {
+    float xv[V], wv[V];
+    ld16(xr + k, xv);
+    ld16(wr + k, wv);
+    #pragma unroll
+    for (int j = 0; j < V; ++j) acc = fmaf(xv[j], wv[j], acc);
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) {
+    float v = activate(acc * scale + (bias ? bias[o] : 0.0f), act);
+    if (residual) v += ld(residual[idx]);
+    st(out + idx, v);
+  }
+}
+
+__global__ void k_f32_to_f16(const float* src, long long count, __half* dst) {
+  const long long i = thread_index();
+  const long long n4 = count >> 2;
+  if (i < n4) {
+    const float4 f = reinterpret_cast<const float4*>(src)[i];
+    uint2 u;
+    __half2* h = reinterpret_cast<__half2*>(&u);
+    h[0] = __floats2half2_rn(f.x, f.y);
+    h[1] = __floats2half2_rn(f.z, f.w);
+    reinterpret_cast<uint2*>(dst)[i] = u;
+  } else if (i == n4) {
+    for (long long j = n4 << 2; j < count; ++j) dst[j] = __float2half(src[j]);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -857,6 +1335,23 @@ __global__ void k_patches(const R* x, int h, int w, int c, int k, int stride, in
   const bool inside = sy >= 0 && sy < h && sx >= 0 && sx < w;
   if (inside) out[i] = x[(static_cast<long long>(sy) * w + sx) * c + ch];
   else st(out + i, 0.0f);
+}
+
+// Vectorized 16-byte patches for c a multiple of V. Block (32, 8), Grid (ceil(k*k*cv / 32), ceil(oh*ow / 8)).
+template <typename R>
+__global__ void k_patches_vec(const R* x, int h, int w, int c, int k, int stride, int pad, int oh, int ow, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const int cv = c / V, cols_v = k * k * cv;
+  const int col = blockIdx.x * 32 + threadIdx.x;
+  const int tok = blockIdx.y * 8 + threadIdx.y;
+  if (col >= cols_v || tok >= oh * ow) return;
+  const int tap = col / cv, chv = col % cv;
+  const int sy = (tok / ow) * stride - pad + tap / k, sx = (tok % ow) * stride - pad + tap % k;
+  const bool inside = sy >= 0 && sy < h && sx >= 0 && sx < w;
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  uint4* ov = reinterpret_cast<uint4*>(out);
+  ov[static_cast<long long>(tok) * cols_v + col] =
+      inside ? xv[(static_cast<long long>(sy) * w + sx) * cv + chv] : make_uint4(0, 0, 0, 0);
 }
 
 // Depthwise 7x7, padding 3. taps: (49, c). One thread per value. Grid: h * w * c.
@@ -925,12 +1420,14 @@ __global__ void k_dwconv7_vec(const R* x, const R* taps, const R* bias, int h, i
 // Normalization and elementwise operations
 // ---------------------------------------------------------------------------------------------
 
-// LayerNorm over groups of g channels, then an activation. One thread per (token, group). Grid: n * (c / g).
+// LayerNorm over groups of g channels, then an activation. Supports strided x (x_stride >= c).
+// One thread per (token, group). Grid: n * (c / g).
 template <typename R>
-__global__ void k_layer_norm(const R* x, const R* gain, const R* bias, int n, int c, int g, float eps, int act, R* out) {
+__global__ void k_layer_norm(const R* x, int x_stride, const R* gain, const R* bias, int n, int c, int g, float eps, int act, R* out) {
   const long long i = thread_index();
-  if (i >= static_cast<long long>(n) * (c / g)) return;
-  const R* xr = x + i * g;
+  const int g_per_tok = c / g;
+  if (i >= static_cast<long long>(n) * g_per_tok) return;
+  const R* xr = x_stride == c ? x + i * g : x + (i / g_per_tok) * x_stride + (i % g_per_tok) * g;
   float mean = 0;
   for (int j = 0; j < g; ++j) mean += ld(xr[j]);
   mean /= static_cast<float>(g);
@@ -945,16 +1442,17 @@ __global__ void k_layer_norm(const R* x, const R* gain, const R* bias, int n, in
 
 // The same with 16-byte loads, for g = NC * gl * V (V values in 16 bytes, gl lanes per group, a power of two
 // up to 32): lane `sub` of a group holds chunks sub, sub + gl, ... of V channels in registers; mean and
-// variance are reduced across the group's lanes. A warp holds 32 / gl groups.
+// variance are reduced across the group's lanes. A warp holds 32 / gl groups. Supports strided x.
 // Blocks of 256 threads. Grid: ceil(groups / (8 * 32 / gl)).
 template <typename R, int NC>
-__global__ void k_layer_norm_vec(const R* x, const R* gain, const R* bias, long long groups, int g, int gl, float eps, int act,
-                                 R* out) {
+__global__ void k_layer_norm_vec(const R* x, int x_stride, int g_per_tok, const R* gain, const R* bias, long long groups,
+                                 int g, int gl, float eps, int act, R* out) {
   constexpr int V = 16 / sizeof(R);
   const int lane = threadIdx.x & 31, sub = lane & (gl - 1);
   const long long grp = (static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * (32 / gl) + lane / gl;
   const bool ok = grp < groups;
-  const R* xr = x + (ok ? grp : 0) * g;
+  const long long g_idx = ok ? grp : 0;
+  const R* xr = x_stride == g_per_tok * g ? x + g_idx * g : x + (g_idx / g_per_tok) * x_stride + (g_idx % g_per_tok) * g;
   float v[NC][V];
   float s = 0;
   #pragma unroll
@@ -984,23 +1482,156 @@ __global__ void k_layer_norm_vec(const R* x, const R* gain, const R* bias, long 
   }
 }
 
+// Generic warp-vectorized LayerNorm for any g a multiple of V (16 bytes). One warp per group, 8 per block.
+template <typename R>
+__global__ void k_layer_norm_warp(const R* x, int x_stride, int g_per_tok, const R* gain, const R* bias, long long groups,
+                                  int g, float eps, int act, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const int lane = threadIdx.x & 31;
+  const long long grp = static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  if (grp >= groups) return;
+  const R* xr = x_stride == g_per_tok * g ? x + grp * g : x + (grp / g_per_tok) * x_stride + (grp % g_per_tok) * g;
+  const int chunks = g / V;
+  float s = 0;
+  for (int c = lane; c < chunks; c += 32) {
+    float v[V];
+    ld16(xr + c * V, v);
+    #pragma unroll
+    for (int i = 0; i < V; ++i) s += v[i];
+  }
+  const float mean = warp_sum(s) / static_cast<float>(g);
+  float sq = 0;
+  for (int c = lane; c < chunks; c += 32) {
+    float v[V];
+    ld16(xr + c * V, v);
+    #pragma unroll
+    for (int i = 0; i < V; ++i) {
+      const float d = v[i] - mean;
+      sq = fmaf(d, d, sq);
+    }
+  }
+  const float inv = 1.0f / sqrtf(warp_sum(sq) / static_cast<float>(g) + eps);
+  for (int c = lane; c < chunks; c += 32) {
+    const int j = c * V;
+    float v[V], gv[V], bv[V];
+    ld16(xr + j, v);
+    ld16(gain + j, gv);
+    ld16(bias + j, bv);
+    #pragma unroll
+    for (int i = 0; i < V; ++i) v[i] = activate((v[i] - mean) * inv * gv[i] + bv[i], act);
+    st16(out + grp * g + j, v);
+  }
+}
+
 // LayerNorm for wide groups: one block per (token, group), the sums reduced over the block.
 // Grid: n * (c / g) blocks.
 template <typename R>
-__global__ void k_layer_norm_wide(const R* x, const R* gain, const R* bias, int g, float eps, int act, R* out) {
+__global__ void k_layer_norm_wide(const R* x, int x_stride, int g_per_tok, const R* gain, const R* bias, int g, float eps, int act, R* out) {
   __shared__ float red[kBlock];
-  const long long base = static_cast<long long>(blockIdx.x) * g;
+  const long long grp = blockIdx.x;
+  const R* xr = x_stride == g_per_tok * g ? x + grp * g : x + (grp / g_per_tok) * x_stride + (grp % g_per_tok) * g;
+  const long long out_base = grp * g;
   float sum = 0;
-  for (int j = threadIdx.x; j < g; j += kBlock) sum += ld(x[base + j]);
+  for (int j = threadIdx.x; j < g; j += kBlock) sum += ld(xr[j]);
   const float mean = block_sum(red, sum) / static_cast<float>(g);
   float var = 0;
   for (int j = threadIdx.x; j < g; j += kBlock) {
-    const float d = ld(x[base + j]) - mean;
+    const float d = ld(xr[j]) - mean;
     var = fmaf(d, d, var);
   }
   const float inv = 1.0f / sqrtf(block_sum(red, var) / static_cast<float>(g) + eps);
   for (int j = threadIdx.x; j < g; j += kBlock)
-    st(out + base + j, activate((ld(x[base + j]) - mean) * inv * ld(gain[j]) + ld(bias[j]), act));
+    st(out + out_base + j, activate((ld(xr[j]) - mean) * inv * ld(gain[j]) + ld(bias[j]), act));
+}
+
+// Fused per-head LayerNorm (g = 64) + rotary encoding directly from strided qkv.
+// GL = 64 / V lanes per head (8 for FP16, 16 for FP32); each lane holds V channels = V/2 rotary pairs.
+// Blocks of 256 threads (8 warps). Grid: ceil(n * heads / (8 * (32 / GL))).
+template <typename R>
+__global__ void k_ln_rotary_g64(const R* x, int x_stride, const R* gain, const R* bias, const float* cosv, const float* sinv,
+                                int n, int heads, float eps, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  constexpr int GL = 64 / V;
+  constexpr int GPW = 32 / GL;
+  const int lane = threadIdx.x & 31, sub = lane & (GL - 1);
+  const long long grp = (static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * GPW + (lane / GL);
+  const long long total = static_cast<long long>(n) * heads;
+  const bool ok = grp < total;
+  const long long g_idx = ok ? grp : 0;
+  const long long tok = g_idx / heads;
+  const int hd = static_cast<int>(g_idx % heads);
+  const R* xr = x + tok * x_stride + hd * 64 + sub * V;
+  float v[V];
+  ld16(xr, v);
+  float s = 0;
+  #pragma unroll
+  for (int i = 0; i < V; ++i) s += v[i];
+  #pragma unroll
+  for (int o = GL / 2; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  const float mean = s * (1.0f / 64.0f);
+  float sq = 0;
+  #pragma unroll
+  for (int i = 0; i < V; ++i) v[i] -= mean, sq = fmaf(v[i], v[i], sq);
+  #pragma unroll
+  for (int o = GL / 2; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+  const float inv = 1.0f / sqrtf(sq * (1.0f / 64.0f) + eps);
+  if (!ok) return;
+  float gv[V], bv[V];
+  ld16(gain + sub * V, gv);
+  ld16(bias + sub * V, bv);
+  #pragma unroll
+  for (int i = 0; i < V; ++i) v[i] = v[i] * inv * gv[i] + bv[i];
+  constexpr int VP = V / 2;
+  const float* cp = cosv + tok * 32 + sub * VP;
+  const float* sp = sinv + tok * 32 + sub * VP;
+  #pragma unroll
+  for (int p = 0; p < VP; ++p) {
+    const float a = v[2 * p], b = v[2 * p + 1], c = cp[p], sn = sp[p];
+    v[2 * p] = a * c - b * sn;
+    v[2 * p + 1] = b * c + a * sn;
+  }
+  st16(out + grp * 64 + sub * V, v);
+}
+
+// Fused concat(a, layer_norm(b)) for cb = NC * 32 * V (e.g. FlexGlue FFN: ca = cb = 512).
+// One warp per token, 8 warps per block. Grid: ceil(n / 8).
+template <typename R, int NC>
+__global__ void k_concat_norm(const R* a, const R* b, const R* gain, const R* bias, int n, int ca, int cb, float eps, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const int lane = threadIdx.x & 31;
+  const long long tok = static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  if (tok >= n) return;
+  const int oc = ca + cb;
+  const uint4* av = reinterpret_cast<const uint4*>(a + tok * ca);
+  uint4* ov = reinterpret_cast<uint4*>(out + tok * oc);
+  const int ca_v = ca / V;
+  for (int j = lane; j < ca_v; j += 32) ov[j] = av[j];
+  const R* br = b + tok * cb;
+  float v[NC][V];
+  float s = 0;
+  #pragma unroll
+  for (int c = 0; c < NC; ++c) {
+    ld16(br + (c * 32 + lane) * V, v[c]);
+    #pragma unroll
+    for (int i = 0; i < V; ++i) s += v[c][i];
+  }
+  const float mean = warp_sum(s) / static_cast<float>(cb);
+  float sq = 0;
+  #pragma unroll
+  for (int c = 0; c < NC; ++c)
+    #pragma unroll
+    for (int i = 0; i < V; ++i) v[c][i] -= mean, sq = fmaf(v[c][i], v[c][i], sq);
+  const float inv = 1.0f / sqrtf(warp_sum(sq) / static_cast<float>(cb) + eps);
+  #pragma unroll
+  for (int c = 0; c < NC; ++c) {
+    const int j = (c * 32 + lane) * V;
+    float gv[V], bv[V];
+    ld16(gain + j, gv);
+    ld16(bias + j, bv);
+    #pragma unroll
+    for (int i = 0; i < V; ++i) v[c][i] = v[c][i] * inv * gv[i] + bv[i];
+    st16(out + tok * oc + ca + j, v[c]);
+  }
 }
 
 template <typename R>
@@ -1012,20 +1643,59 @@ __global__ void k_unary(const R* x, long long count, int op, R* out) {
 }
 
 template <typename R>
+__global__ void k_unary_vec(const R* x, long long count_v, int op, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const long long i = thread_index();
+  if (i >= count_v) return;
+  float v[V];
+  ld16(x + i * V, v);
+  #pragma unroll
+  for (int j = 0; j < V; ++j) v[j] = activate(v[j], op);
+  st16(out + i * V, v);
+}
+
+template <typename R>
 __global__ void k_add(const R* a, const R* b, long long count, R* out) {
   const long long i = thread_index();
   if (i >= count) return;
   st(out + i, ld(a[i]) + ld(b[i]));
 }
 
+template <typename R>
+__global__ void k_add_vec(const R* a, const R* b, long long count_v, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const long long i = thread_index();
+  if (i >= count_v) return;
+  float va[V], vb[V];
+  ld16(a + i * V, va);
+  ld16(b + i * V, vb);
+  #pragma unroll
+  for (int j = 0; j < V; ++j) va[j] += vb[j];
+  st16(out + i * V, va);
+}
+
 // Copies channels [first, first + count) of x (c channels) to channels [at, at + count) of out (oc channels).
-// Grid: n * count. Serves slice (at = 0, oc = count) and both halves of concat.
+// Grid: n * count. Serves slice materialization and unaligned concat.
 template <typename R>
 __global__ void k_copy_channels(const R* x, int n, int c, int first, int count, int at, int oc, R* out) {
   const long long i = thread_index();
   if (i >= static_cast<long long>(n) * count) return;
   const long long tok = i / count, j = i % count;
   out[tok * oc + at + j] = x[tok * c + first + j];
+}
+
+// Single-pass 16-byte vectorized concat(a, b) for ca and cb multiples of V. Block (32, 8).
+template <typename R>
+__global__ void k_concat_vec(const R* a, const R* b, int n, int ca_v, int cb_v, R* out) {
+  const int col = blockIdx.x * 32 + threadIdx.x;
+  const int tok = blockIdx.y * 8 + threadIdx.y;
+  const int oc_v = ca_v + cb_v;
+  if (col >= oc_v || tok >= n) return;
+  const uint4* av = reinterpret_cast<const uint4*>(a);
+  const uint4* bv = reinterpret_cast<const uint4*>(b);
+  uint4* ov = reinterpret_cast<uint4*>(out);
+  ov[static_cast<long long>(tok) * oc_v + col] =
+      col < ca_v ? av[static_cast<long long>(tok) * ca_v + col] : bv[static_cast<long long>(tok) * cb_v + (col - ca_v)];
 }
 
 // (h, w, c) -> (h / 2, w / 2, 4c); output channel = c * 4 + dy * 2 + dx. Grid: output elements.
@@ -1062,6 +1732,30 @@ __global__ void k_resize(const R* x, int h, int w, int c, int oh, int ow, R* out
   st(out + i, (p00 * (1 - tx) + p01 * tx) * (1 - ty) + (p10 * (1 - tx) + p11 * tx) * ty);
 }
 
+// Vectorized 16-byte bilinear resize for c a multiple of V. Block (32, 8).
+template <typename R>
+__global__ void k_resize_vec(const R* x, int h, int w, int c, int oh, int ow, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const int cv = c / V;
+  const int chv = blockIdx.x * 32 + threadIdx.x;
+  const int tok = blockIdx.y * 8 + threadIdx.y;
+  if (chv >= cv || tok >= oh * ow) return;
+  int y0, y1, x0, x1;
+  float ty, tx;
+  resize_src(tok / ow, oh, h, &y0, &y1, &ty);
+  resize_src(tok % ow, ow, w, &x0, &x1, &tx);
+  const int ch = chv * V;
+  float p00[V], p01[V], p10[V], p11[V], v[V];
+  ld16(x + (static_cast<long long>(y0) * w + x0) * c + ch, p00);
+  ld16(x + (static_cast<long long>(y0) * w + x1) * c + ch, p01);
+  ld16(x + (static_cast<long long>(y1) * w + x0) * c + ch, p10);
+  ld16(x + (static_cast<long long>(y1) * w + x1) * c + ch, p11);
+  const float omx = 1.0f - tx, omy = 1.0f - ty;
+  #pragma unroll
+  for (int j = 0; j < V; ++j) v[j] = (p00[j] * omx + p01[j] * tx) * omy + (p10[j] * omx + p11[j] * tx) * ty;
+  st16(out + static_cast<long long>(tok) * c + ch, v);
+}
+
 // Per token: x / max(|x|, 1e-12). Grid: n.
 template <typename R>
 __global__ void k_l2_normalize(const R* x, int n, int c, R* out) {
@@ -1077,31 +1771,77 @@ __global__ void k_l2_normalize(const R* x, int n, int c, R* out) {
   for (int j = 0; j < c; ++j) st(out + i * c + j, ld(xr[j]) * inv);
 }
 
-// Rotary encoding. cosv, sinv: (n, pairs). Grid: n * heads * pairs.
+// Coalesced sub-warp L2 normalize for c = gl * V (gl power of 2 <= 32). Blocks of 256 threads.
 template <typename R>
-__global__ void k_rotary(const R* x, const float* cosv, const float* sinv, int n, int heads, int pairs, R* out) {
+__global__ void k_l2_normalize_vec(const R* x, int n, int c, int gl, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const int lane = threadIdx.x & 31, sub = lane & (gl - 1);
+  const long long tok = (static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5)) * (32 / gl) + (lane / gl);
+  const bool ok = tok < n;
+  const R* xr = x + (ok ? tok : 0) * c + sub * V;
+  float v[V];
+  ld16(xr, v);
+  float sq = 0;
+  #pragma unroll
+  for (int i = 0; i < V; ++i) sq = fmaf(v[i], v[i], sq);
+  for (int o = gl / 2; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+  const float inv = 1.0f / fmaxf(sqrtf(sq), 1e-12f);
+  if (!ok) return;
+  #pragma unroll
+  for (int i = 0; i < V; ++i) v[i] *= inv;
+  st16(out + tok * c + sub * V, v);
+}
+
+// Rotary encoding. cosv, sinv: (n, pairs). Supports strided x (x_stride >= 2 * heads * pairs). Grid: n * heads * pairs.
+template <typename R>
+__global__ void k_rotary(const R* x, int x_stride, const float* cosv, const float* sinv, int n, int heads, int pairs, R* out) {
   const long long i = thread_index();
   const int per_token = heads * pairs;
   if (i >= static_cast<long long>(n) * per_token) return;
   const long long tok = i / per_token;
-  const int j = static_cast<int>(i % per_token) % pairs;
+  const int rem = static_cast<int>(i % per_token), j = rem % pairs;
   const float c = cosv[tok * pairs + j], s = sinv[tok * pairs + j];
-  const float a = ld(x[2 * i]), b = ld(x[2 * i + 1]);
+  const R* xp = x + tok * x_stride + 2 * rem;
+  const float a = ld(xp[0]), b = ld(xp[1]);
   st(out + 2 * i, a * c - b * s);
   st(out + 2 * i + 1, b * c + a * s);
 }
 
-// Rotary encoding with the tables as tensors in the storage type (LightGlue: made per image). cosv, sinv:
-// (n, pairs). Grid: n * heads * pairs.
+// Vectorized 16-byte rotary encoding for pairs a multiple of V/2 and strided x aligned to V. Block (32, 8).
+template <typename R, typename T>
+__global__ void k_rotary_vec(const R* x, int x_stride, const T* cosv, const T* sinv, int n, int heads, int pairs, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  constexpr int VP = V / 2;
+  const int cph = pairs / VP;
+  const int cpt = heads * cph;
+  const int ch = blockIdx.x * 32 + threadIdx.x;
+  const int tok = blockIdx.y * 8 + threadIdx.y;
+  if (ch >= cpt || tok >= n) return;
+  const int j = (ch % cph) * VP;
+  float v[V];
+  ld16(x + static_cast<long long>(tok) * x_stride + ch * V, v);
+  const T* cp = cosv + static_cast<long long>(tok) * pairs + j;
+  const T* sp = sinv + static_cast<long long>(tok) * pairs + j;
+  #pragma unroll
+  for (int p = 0; p < VP; ++p) {
+    const float a = v[2 * p], b = v[2 * p + 1], c = ld(cp[p]), s = ld(sp[p]);
+    v[2 * p] = a * c - b * s;
+    v[2 * p + 1] = b * c + a * s;
+  }
+  st16(out + static_cast<long long>(tok) * (heads * pairs * 2) + ch * V, v);
+}
+
+// Rotary encoding with the tables as tensors in the storage type (LightGlue: made per image). Supports strided x.
 template <typename R>
-__global__ void k_rotary_t(const R* x, const R* cosv, const R* sinv, int n, int heads, int pairs, R* out) {
+__global__ void k_rotary_t(const R* x, int x_stride, const R* cosv, const R* sinv, int n, int heads, int pairs, R* out) {
   const long long i = thread_index();
   const int per_token = heads * pairs;
   if (i >= static_cast<long long>(n) * per_token) return;
   const long long tok = i / per_token;
-  const int j = static_cast<int>(i % per_token) % pairs;
+  const int rem = static_cast<int>(i % per_token), j = rem % pairs;
   const float c = ld(cosv[tok * pairs + j]), s = ld(sinv[tok * pairs + j]);
-  const float a = ld(x[2 * i]), b = ld(x[2 * i + 1]);
+  const R* xp = x + tok * x_stride + 2 * rem;
+  const float a = ld(xp[0]), b = ld(xp[1]);
   st(out + 2 * i, a * c - b * s);
   st(out + 2 * i + 1, b * c + a * s);
 }
@@ -1114,49 +1854,101 @@ __global__ void k_gather_rows(const R* x, const int* rows, int c, int count, R* 
   out[i] = x[static_cast<long long>(rows[i / c]) * c + i % c];
 }
 
+// Vectorized 16-byte gather_rows for c a multiple of V. Block (32, 8).
+template <typename R>
+__global__ void k_gather_rows_vec(const R* x, const int* rows, int cv, int count, R* out) {
+  const int col = blockIdx.x * 32 + threadIdx.x;
+  const int r = blockIdx.y * 8 + threadIdx.y;
+  if (col >= cv || r >= count) return;
+  const uint4* xv = reinterpret_cast<const uint4*>(x);
+  uint4* ov = reinterpret_cast<uint4*>(out);
+  ov[static_cast<long long>(r) * cv + col] = xv[static_cast<long long>(rows[r]) * cv + col];
+}
+
 // ---------------------------------------------------------------------------------------------
 // LightGlue's match assignment (core/ops.h) on s (M, N) float, made by the read-out's product:
-//   score(i, j) = ((s_ij - row_lse_i) + (s_ij - col_lse_j)) + (logsigmoid(za_i) + logsigmoid(zb_j))
-// in four passes: the log-sum-exp of every row and of every column, then the best of every row and of
-// every column. The order of operations is the host's (core/assignment.h); ties go to the lower index.
-// Row kernels: one warp per row, 8 per block (grid ceil(M / 8)). Column kernels: one thread per column.
+//   score(i, j) = ((s_ij - row_lse_i) + (s_ij - col_lse_j)) + (ls0_i + ls1_j)
+// where ls0_i = log_sigmoid(za_i) and ls1_j = log_sigmoid(zb_j) are precomputed in the LSE passes.
+// Row kernels: one warp per row, 8 per block. Column kernels: 8 warps x 32 columns per block.
 // ---------------------------------------------------------------------------------------------
 __device__ __forceinline__ float log_sigmoid(float z) { return fminf(z, 0.0f) - log1pf(expf(-fabsf(z))); }
 
-__global__ void k_lse_rows(const float* s, int M, int N, float* lse) {
+template <typename R>
+__global__ void k_lse_rows(const float* s, const R* za, int M, int N, float* lse, float* ls0) {
   const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (r >= M) return;
   const float* row = s + static_cast<long long>(r) * N;
   float top = -INFINITY;
-  for (int j = lane; j < N; j += 32) top = fmaxf(top, row[j]);
+  if ((N & 3) == 0) {
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    const int n4 = N >> 2;
+    for (int j = lane; j < n4; j += 32) {
+      const float4 v = row4[j];
+      top = fmaxf(top, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+  } else {
+    for (int j = lane; j < N; j += 32) top = fmaxf(top, row[j]);
+  }
   for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
   float sum = 0.0f;
-  for (int j = lane; j < N; j += 32) sum += expf(row[j] - top);
+  if ((N & 3) == 0) {
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    const int n4 = N >> 2;
+    for (int j = lane; j < n4; j += 32) {
+      const float4 v = row4[j];
+      sum += expf(v.x - top) + expf(v.y - top) + expf(v.z - top) + expf(v.w - top);
+    }
+  } else {
+    for (int j = lane; j < N; j += 32) sum += expf(row[j] - top);
+  }
   for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-  if (lane == 0) lse[r] = top + logf(sum);
+  if (lane == 0) {
+    lse[r] = top + logf(sum);
+    ls0[r] = log_sigmoid(ld(za[r]));
+  }
 }
 
-__global__ void k_lse_cols(const float* s, int M, int N, float* lse) {
-  const long long j = thread_index();
-  if (j >= N) return;
-  float top = -INFINITY;
-  for (int i = 0; i < M; ++i) top = fmaxf(top, s[static_cast<long long>(i) * N + j]);
-  float sum = 0.0f;
-  for (int i = 0; i < M; ++i) sum += expf(s[static_cast<long long>(i) * N + j] - top);
-  lse[j] = top + logf(sum);
-}
-
+// Tiled column LSE: block (32, 8), 8 warps cooperate across M rows on 32 coalesced columns.
 template <typename R>
-__global__ void k_best_rows(const float* s, int M, int N, const float* row_lse, const float* col_lse, const R* za, const R* zb,
-                            int* best, float* value) {
+__global__ void k_lse_cols_tiled(const float* s, const R* zb, int M, int N, float* lse, float* ls1) {
+  __shared__ float sm_top[8][32];
+  __shared__ float sm_sum[8][32];
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int col = blockIdx.x * 32 + tx;
+  float top = -INFINITY;
+  if (col < N) {
+    for (int i = ty; i < M; i += 8) top = fmaxf(top, s[static_cast<long long>(i) * N + col]);
+  }
+  sm_top[ty][tx] = top;
+  __syncthreads();
+  float gtop = sm_top[0][tx];
+  #pragma unroll
+  for (int k = 1; k < 8; ++k) gtop = fmaxf(gtop, sm_top[k][tx]);
+  float sum = 0.0f;
+  if (col < N) {
+    for (int i = ty; i < M; i += 8) sum += expf(s[static_cast<long long>(i) * N + col] - gtop);
+  }
+  sm_sum[ty][tx] = sum;
+  __syncthreads();
+  if (ty == 0 && col < N) {
+    float total = sm_sum[0][tx];
+    #pragma unroll
+    for (int k = 1; k < 8; ++k) total += sm_sum[k][tx];
+    lse[col] = gtop + logf(total);
+    ls1[col] = log_sigmoid(ld(zb[col]));
+  }
+}
+
+__global__ void k_best_rows(const float* s, int M, int N, const float* row_lse, const float* col_lse, const float* ls0,
+                            const float* ls1, int* best, float* value) {
   const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (r >= M) return;
   const float* row = s + static_cast<long long>(r) * N;
-  const float lr = row_lse[r], l0 = log_sigmoid(ld(za[r]));
+  const float lr = row_lse[r], l0 = ls0[r];
   float top = -INFINITY;
   int at = N;
   for (int j = lane; j < N; j += 32) {
-    const float v = ((row[j] - lr) + (row[j] - col_lse[j])) + (l0 + log_sigmoid(ld(zb[j])));
+    const float v = ((row[j] - lr) + (row[j] - col_lse[j])) + (l0 + ls1[j]);
     if (v > top) top = v, at = j;
   }
   for (int o = 16; o > 0; o >>= 1) {
@@ -1167,20 +1959,37 @@ __global__ void k_best_rows(const float* s, int M, int N, const float* row_lse, 
   if (lane == 0) best[r] = at, value[r] = top;
 }
 
-template <typename R>
-__global__ void k_best_cols(const float* s, int M, int N, const float* row_lse, const float* col_lse, const R* za, const R* zb,
-                            int* best, float* value) {
-  const long long j = thread_index();
-  if (j >= N) return;
-  const float lc = col_lse[j], l1 = log_sigmoid(ld(zb[j]));
+// Tiled column argmax: block (32, 8), 8 warps cooperate across M rows on 32 coalesced columns.
+__global__ void k_best_cols_tiled(const float* s, int M, int N, const float* row_lse, const float* col_lse, const float* ls0,
+                                  const float* ls1, int* best, float* value) {
+  __shared__ float sm_val[8][32];
+  __shared__ int sm_idx[8][32];
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int col = blockIdx.x * 32 + tx;
   float top = -INFINITY;
-  int at = 0;
-  for (int i = 0; i < M; ++i) {
-    const float sij = s[static_cast<long long>(i) * N + j];
-    const float v = ((sij - row_lse[i]) + (sij - lc)) + (log_sigmoid(ld(za[i])) + l1);
-    if (v > top) top = v, at = i;
+  int at = M;
+  if (col < N) {
+    const float lc = col_lse[col], l1 = ls1[col];
+    for (int i = ty; i < M; i += 8) {
+      const float sij = s[static_cast<long long>(i) * N + col];
+      const float v = ((sij - row_lse[i]) + (sij - lc)) + (ls0[i] + l1);
+      if (v > top) top = v, at = i;
+    }
   }
-  best[j] = at, value[j] = top;
+  sm_val[ty][tx] = top;
+  sm_idx[ty][tx] = at;
+  __syncthreads();
+  if (ty == 0 && col < N) {
+    float bv = sm_val[0][tx];
+    int bi = sm_idx[0][tx];
+    #pragma unroll
+    for (int k = 1; k < 8; ++k) {
+      const float vk = sm_val[k][tx];
+      const int ik = sm_idx[k][tx];
+      if (vk > bv || (vk == bv && ik < bi)) bv = vk, bi = ik;
+    }
+    best[col] = bi, value[col] = bv;
+  }
 }
 
 // Bilinear samples at points in [-1, 1], border clamped. Grid: n * c.
@@ -1197,6 +2006,31 @@ __global__ void k_sample(const R* x, const float* pts, int h, int w, int c, int 
   const float p00 = ld(x[(static_cast<long long>(y0) * w + x0) * c + ch]), p01 = ld(x[(static_cast<long long>(y0) * w + x1) * c + ch]);
   const float p10 = ld(x[(static_cast<long long>(y1) * w + x0) * c + ch]), p11 = ld(x[(static_cast<long long>(y1) * w + x1) * c + ch]);
   st(out + i, p00 * (1 - tx) * (1 - ty) + p01 * tx * (1 - ty) + p10 * (1 - tx) * ty + p11 * tx * ty);
+}
+
+// Vectorized 16-byte bilinear sampling for c a multiple of V. Block (32, 8).
+template <typename R>
+__global__ void k_sample_vec(const R* x, const float* pts, int h, int w, int c, int n, R* out) {
+  constexpr int V = 16 / sizeof(R);
+  const int cv = c / V;
+  const int chv = blockIdx.x * 32 + threadIdx.x;
+  const int p = blockIdx.y * 8 + threadIdx.y;
+  if (chv >= cv || p >= n) return;
+  float fx = (pts[2 * p] + 1.0f) * 0.5f * static_cast<float>(w) - 0.5f;
+  float fy = (pts[2 * p + 1] + 1.0f) * 0.5f * static_cast<float>(h) - 0.5f;
+  fx = fminf(fmaxf(fx, 0.0f), static_cast<float>(w - 1)), fy = fminf(fmaxf(fy, 0.0f), static_cast<float>(h - 1));
+  const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy), x1 = min(x0 + 1, w - 1), y1 = min(y0 + 1, h - 1);
+  const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
+  const float w00 = (1.0f - tx) * (1.0f - ty), w01 = tx * (1.0f - ty), w10 = (1.0f - tx) * ty, w11 = tx * ty;
+  const int ch = chv * V;
+  float p00[V], p01[V], p10[V], p11[V], v[V];
+  ld16(x + (static_cast<long long>(y0) * w + x0) * c + ch, p00);
+  ld16(x + (static_cast<long long>(y0) * w + x1) * c + ch, p01);
+  ld16(x + (static_cast<long long>(y1) * w + x0) * c + ch, p10);
+  ld16(x + (static_cast<long long>(y1) * w + x1) * c + ch, p11);
+  #pragma unroll
+  for (int j = 0; j < V; ++j) v[j] = p00[j] * w00 + p01[j] * w01 + p10[j] * w10 + p11[j] * w11;
+  st16(out + static_cast<long long>(p) * c + ch, v);
 }
 
 // Match read-out of one query from its logits over the h x w cells (see Ops::readout and core/readout.h,
@@ -1580,37 +2414,75 @@ class Buffer {
   void download(void* dst, size_t bytes) const {
     if (bytes) JMT_CUDA_CHECK(cudaMemcpy(dst, p_, bytes, cudaMemcpyDeviceToHost));
   }
+  void download_async(void* dst, size_t bytes) const {
+    if (bytes) JMT_CUDA_CHECK(cudaMemcpyAsync(dst, p_, bytes, cudaMemcpyDeviceToHost, 0));
+  }
 
  private:
   PoolPtr pool_;
   size_t bytes_;
   void* p_;
 };
+using BufferPtr = std::shared_ptr<Buffer>;
 
 // Elements are float, or __half when `half` is set (the read-out's positions and masses are float in both
-// modes).
+// modes). Supports strided channel views (offset, stride) sharing the parent's Buffer with zero copy.
 struct CudaTensor : Tensor {
   bool half;
-  Buffer buf;
+  BufferPtr buf;
+  int offset = 0;  // starting channel offset in elements
+  int stride = 0;  // elements per token row (== c when contiguous)
   CudaTensor(const PoolPtr& pool, int h_, int w_, int c_, bool half_)
-      : half(half_), buf(pool, static_cast<size_t>(h_) * w_ * c_ * (half_ ? sizeof(__half) : sizeof(float))) {
+      : half(half_),
+        buf(std::make_shared<Buffer>(pool, static_cast<size_t>(h_) * w_ * c_ * (half_ ? sizeof(__half) : sizeof(float)))),
+        offset(0),
+        stride(c_) {
     h = h_, w = w_, c = c_;
+  }
+  CudaTensor(BufferPtr b, int h_, int w_, int c_, bool half_, int off_, int str_)
+      : half(half_), buf(std::move(b)), offset(off_), stride(str_) {
+    h = h_, w = w_, c = c_;
+  }
+  bool is_contiguous() const { return offset == 0 && stride == c; }
+  template <typename T>
+  T* ptr() const {
+    return buf->template as<T>() + offset;
   }
   void read(float* dst) const override {
     const size_t count = size();
-    if (!half) {
-      buf.download(dst, count * sizeof(float));
+    if (count == 0) return;
+    if (is_contiguous()) {
+      if (!half) {
+        buf->download(dst, count * sizeof(float));
+        return;
+      }
+      std::vector<uint16_t> bits(count);
+      buf->download(bits.data(), count * sizeof(uint16_t));
+      for (size_t i = 0; i < count; ++i) dst[i] = half_to_float(bits[i]);
       return;
     }
-    std::vector<uint16_t> bits(count);
-    buf.download(bits.data(), count * sizeof(uint16_t));
-    for (size_t i = 0; i < count; ++i) dst[i] = half_to_float(bits[i]);
+    const int tokens = n();
+    const size_t total = static_cast<size_t>(tokens) * stride;
+    if (!half) {
+      std::vector<float> tmp(total);
+      buf->download(tmp.data(), total * sizeof(float));
+      for (int t = 0; t < tokens; ++t)
+        std::memcpy(dst + static_cast<size_t>(t) * c, tmp.data() + static_cast<size_t>(t) * stride + offset,
+                    static_cast<size_t>(c) * sizeof(float));
+      return;
+    }
+    std::vector<uint16_t> bits(total);
+    buf->download(bits.data(), total * sizeof(uint16_t));
+    for (int t = 0; t < tokens; ++t)
+      for (int j = 0; j < c; ++j)
+        dst[static_cast<size_t>(t) * c + j] = half_to_float(bits[static_cast<size_t>(t) * stride + offset + j]);
   }
 };
 
 template <typename R>
 class CudaOps : public Ops {
   static constexpr bool kHalf = sizeof(R) == sizeof(__half);
+  static constexpr int kVec = 16 / sizeof(R);
   using Ptr = std::shared_ptr<CudaTensor>;
 
  public:
@@ -1625,6 +2497,7 @@ class CudaOps : public Ops {
     if (e && std::string(e) == "k16") chunk_ = 16;
     else if (e && *e && std::string(e) != "k8") fail("unknown JMT_CUDA_GEMM");
     if ((e = std::getenv("JMT_CUDA_TENSOR"))) tensor_ = std::atoi(e);
+    if ((e = std::getenv("JMT_CUDA_MMA"))) mma_mode_ = std::atoi(e);
     if ((e = std::getenv("JMT_CUDA_READOUT"))) readout_device_ = std::atoi(e) != 0;
     if ((e = std::getenv("JMT_CUDA_FLASH"))) flash_ = std::atoi(e);
     if ((e = std::getenv("JMT_CUDA_SPLIT"))) split_ = std::atoi(e) != 0;
@@ -1640,7 +2513,7 @@ class CudaOps : public Ops {
 
   TensorPtr upload(const float* data, int h, int w, int c) override {
     Ptr out = make(h, w, c);
-    store(data, out->size(), out->buf);
+    store(data, out->size(), *out->buf);
     return out;
   }
 
@@ -1678,7 +2551,7 @@ class CudaOps : public Ops {
     g_profile.tag("preprocess");
     launch(k_preprocess<R>, static_cast<long long>(out_h) * out_w, image.template as<unsigned char>(), dtaps.template as<float>(),
            stride, channels, out_h, out_w, make_float3(mean[0], mean[1], mean[2]), make_float3(std[0], std[1], std[2]),
-           out->buf.template as<R>());
+           out->template ptr<R>());
     return out;
   }
 
@@ -1692,31 +2565,70 @@ class CudaOps : public Ops {
     if (weight.shape.size() != 2 || weight.shape[1] != x.c) fail("linear: shape mismatch");
     const int out_c = weight.shape[0], in_c = weight.shape[1];
     if (residual && (residual->n() != x.n() || residual->c != out_c)) fail("linear: residual shape mismatch");
-    const bool by_output = tensor_product(x.n(), in_c, out_c);
+    const TensorPtr rc = residual ? ensure_contiguous(residual) : nullptr;
+    if constexpr (!kHalf) {
+      if (split_product(x.n(), in_c, out_c) && x.offset % 4 == 0 && x.stride % 4 == 0) {
+        const __half* ws = matrix_split(weight, in_c, out_c,
+                                        [&](int o, int i) { return weight.data[static_cast<size_t>(o) * in_c + i]; });
+        g_profile.tag("linear %d -> %d, n %d", in_c, out_c, x.n());
+        Ptr out = make(x.h, x.w, out_c);
+        Gemm a{};
+        a.n = x.n(), a.cin = in_c, a.cout = out_c, a.scale = 1.0f;
+        a.x_row = x.stride, a.o_row = out_c, a.w_in = 1, a.w_out = in_c;
+        a.act = act_code(act), a.residual = rc ? dev(rc).template ptr<float>() : nullptr;
+        gemm_split<true>(x.template ptr<float>(), ws, static_cast<long long>(in_c) * out_c, bias ? vec<float>(*bias) : nullptr,
+                         a, out->template ptr<float>(), 1);
+        return out;
+      }
+    }
+    const bool use_matvec = out_c <= 8 && in_c % kVec == 0 && x.offset % kVec == 0 && x.stride % kVec == 0;
+    const bool by_output = use_matvec || (tensor_product(x.n(), in_c, out_c) && x.offset % 4 == 0 && x.stride % 4 == 0);
     const R* w = matrix(weight, in_c, out_c, by_output, [&](int o, int i) { return weight.data[static_cast<size_t>(o) * in_c + i]; });
     g_profile.tag("linear %d -> %d, n %d", in_c, out_c, x.n());
-    return product(x.buf.template as<R>(), x.h, x.w, in_c, w, by_output, bias, out_c, act_code(act),
-                   residual ? dev(residual).buf.template as<R>() : nullptr);
+    return product(x.template ptr<R>(), x.h, x.w, in_c, x.stride, x.offset, w, by_output, bias, out_c, act_code(act),
+                   rc ? dev(rc).template ptr<R>() : nullptr);
   }
 
   TensorPtr conv(const TensorPtr& xp, const Param& weight, const Param& bias, int k, int stride, int pad) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     if (weight.shape.size() != 4 || weight.shape[1] != x.c || weight.shape[2] != k) fail("conv: shape mismatch");
     const int out_c = weight.shape[0], in_c = weight.shape[1];
     const int oh = (x.h + 2 * pad - k) / stride + 1, ow = (x.w + 2 * pad - k) / stride + 1, cols = k * k * in_c;
     Ptr patches = make(oh, ow, cols);
     g_profile.tag("conv%d c%d -> %d, %dx%d", k, in_c, out_c, ow, oh);
-    launch(k_patches<R>, static_cast<long long>(patches->size()), x.buf.template as<R>(), x.h, x.w, x.c, k, stride, pad, oh,
-           ow, patches->buf.template as<R>());
+    if (x.c % kVec == 0) {
+      const int cols_v = k * k * (x.c / kVec);
+      launch_grid(k_patches_vec<R>, dim3((cols_v + 31) / 32, (oh * ow + 7) / 8), dim3(32, 8), x.template ptr<R>(), x.h, x.w,
+                  x.c, k, stride, pad, oh, ow, patches->template ptr<R>());
+    } else {
+      launch(k_patches<R>, static_cast<long long>(patches->size()), x.template ptr<R>(), x.h, x.w, x.c, k, stride, pad, oh,
+             ow, patches->template ptr<R>());
+    }
+    if constexpr (!kHalf) {
+      if (split_product(oh * ow, cols, out_c)) {
+        const __half* ws = matrix_split(weight, cols, out_c, [&](int o, int i) {
+          return weight.data[(static_cast<size_t>(o) * in_c + i % in_c) * k * k + i / in_c];
+        });
+        Ptr out = make(oh, ow, out_c);
+        Gemm a{};
+        a.n = oh * ow, a.cin = cols, a.cout = out_c, a.scale = 1.0f;
+        a.x_row = cols, a.o_row = out_c, a.w_in = 1, a.w_out = cols, a.act = kNoAct;
+        gemm_split<true>(patches->template ptr<float>(), ws, static_cast<long long>(cols) * out_c, vec<float>(bias), a,
+                         out->template ptr<float>(), 1);
+        return out;
+      }
+    }
     const bool by_output = tensor_product(oh * ow, cols, out_c);
     const R* w = matrix(weight, cols, out_c, by_output, [&](int o, int i) {  // input i = (ky, kx, channel)
       return weight.data[(static_cast<size_t>(o) * in_c + i % in_c) * k * k + i / in_c];
     });
-    return product(patches->buf.template as<R>(), oh, ow, cols, w, by_output, &bias, out_c, kNoAct, nullptr);
+    return product(patches->template ptr<R>(), oh, ow, cols, cols, 0, w, by_output, &bias, out_c, kNoAct, nullptr);
   }
 
   TensorPtr dwconv7(const TensorPtr& xp, const Param& weight, const Param& bias) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     const int c = x.c;
     const R* taps = param<R>(weight, 1, static_cast<size_t>(49) * c, [&](float* dst) {
       for (int ch = 0; ch < c; ++ch)
@@ -1724,13 +2636,13 @@ class CudaOps : public Ops {
     });
     Ptr out = make(x.h, x.w, c);
     g_profile.tag("dwconv7 c%d %dx%d", c, x.w, x.h);
-    constexpr int V = 16 / sizeof(R), TX = 4;
-    if (c % V == 0)
-      launch(k_dwconv7_vec<R, TX>, static_cast<long long>(x.h) * ((x.w + TX - 1) / TX) * (c / V), x.buf.template as<R>(), taps,
-             vec<R>(bias), x.h, x.w, c, out->buf.template as<R>());
+    constexpr int TX = 4;
+    if (c % kVec == 0)
+      launch(k_dwconv7_vec<R, TX>, static_cast<long long>(x.h) * ((x.w + TX - 1) / TX) * (c / kVec), x.template ptr<R>(), taps,
+             vec<R>(bias), x.h, x.w, c, out->template ptr<R>());
     else
-      launch(k_dwconv7<R>, static_cast<long long>(x.size()), x.buf.template as<R>(), taps, vec<R>(bias), x.h, x.w, c,
-             out->buf.template as<R>());
+      launch(k_dwconv7<R>, static_cast<long long>(x.size()), x.template ptr<R>(), taps, vec<R>(bias), x.h, x.w, c,
+             out->template ptr<R>());
     return out;
   }
 
@@ -1743,86 +2655,173 @@ class CudaOps : public Ops {
     const int g = static_cast<int>(gain.size());
     if (g <= 0 || x.c % g != 0) fail("layer_norm: shape mismatch");
     Ptr out = make(x.h, x.w, x.c);
-    const long long groups = static_cast<long long>(x.n()) * (x.c / g);
+    const int g_per_tok = x.c / g;
+    const long long groups = static_cast<long long>(x.n()) * g_per_tok;
     const int a = act_code(act);
     g_profile.tag("layer_norm c%d g%d n %d", x.c, g, x.n());
-    // 16-byte loads: g / V chunks of V values, a power of two up to 32 (one group per gl lanes) or 32 lanes
-    // with nc = 2, 4 or 8 chunks each.
-    constexpr int V = 16 / sizeof(R);
-    const int chunks = g % V == 0 ? g / V : 0;
-    const int gl = chunks >= 32 ? 32 : chunks, nc = chunks / std::max(gl, 1);
-    const bool pow2 = gl > 0 && (gl & (gl - 1)) == 0 && gl * nc == chunks && (nc == 1 || nc == 2 || nc == 4 || nc == 8);
-    const long long per_block = 8LL * (32 / std::max(gl, 1)), blocks = (groups + per_block - 1) / per_block;
-    if (pow2 && blocks <= INT_MAX) {
-      auto kern = nc == 1 ? k_layer_norm_vec<R, 1> : nc == 2 ? k_layer_norm_vec<R, 2> : nc == 4 ? k_layer_norm_vec<R, 4> : k_layer_norm_vec<R, 8>;
-      launch_grid(kern, dim3(static_cast<unsigned>(blocks)), dim3(kBlock), x.buf.template as<R>(), vec<R>(gain), vec<R>(bias),
-                  groups, g, gl, eps, a, out->buf.template as<R>());
-    } else if (g >= kBlock && groups <= INT_MAX)
-      launch_grid(k_layer_norm_wide<R>, dim3(static_cast<unsigned>(groups)), dim3(kBlock), x.buf.template as<R>(),
-                  vec<R>(gain), vec<R>(bias), g, eps, a, out->buf.template as<R>());
-    else
-      launch(k_layer_norm<R>, groups, x.buf.template as<R>(), vec<R>(gain), vec<R>(bias), x.n(), x.c, g, eps, a,
-             out->buf.template as<R>());
+    const bool aligned = g % kVec == 0 && x.offset % kVec == 0 && x.stride % kVec == 0;
+    const int chunks = aligned ? g / kVec : 0;
+    // Choose (gl, nc) with gl power of 2 <= 32 and nc in {1, 2, 3, 4, 8} (covers pow2 and 3 * pow2 such as 96, 192).
+    int gl = 0, nc = 0;
+    if (chunks > 0) {
+      if (chunks % 3 == 0 && chunks / 3 <= 32 && ((chunks / 3) & (chunks / 3 - 1)) == 0) {
+        gl = chunks / 3;
+        nc = 3;
+      } else {
+        const int g_try = chunks >= 32 ? 32 : chunks;
+        const int n_try = chunks / g_try;
+        if ((g_try & (g_try - 1)) == 0 && g_try * n_try == chunks && (n_try == 1 || n_try == 2 || n_try == 4 || n_try == 8)) {
+          gl = g_try;
+          nc = n_try;
+        }
+      }
+    }
+    if (gl > 0) {
+      const long long per_block = 8LL * (32 / gl), blocks = (groups + per_block - 1) / per_block;
+      if (blocks <= INT_MAX) {
+        auto kern = nc == 1 ? k_layer_norm_vec<R, 1>
+                  : nc == 2 ? k_layer_norm_vec<R, 2>
+                  : nc == 3 ? k_layer_norm_vec<R, 3>
+                  : nc == 4 ? k_layer_norm_vec<R, 4>
+                            : k_layer_norm_vec<R, 8>;
+        launch_grid(kern, dim3(static_cast<unsigned>(blocks)), dim3(kBlock), x.template ptr<R>(), x.stride, g_per_tok,
+                    vec<R>(gain), vec<R>(bias), groups, g, gl, eps, a, out->template ptr<R>());
+        return out;
+      }
+    }
+    if (aligned && (groups + 7) / 8 <= INT_MAX) {
+      launch_grid(k_layer_norm_warp<R>, dim3(static_cast<unsigned>((groups + 7) / 8)), dim3(kBlock), x.template ptr<R>(),
+                  x.stride, g_per_tok, vec<R>(gain), vec<R>(bias), groups, g, eps, a, out->template ptr<R>());
+    } else if (g >= kBlock && groups <= INT_MAX) {
+      launch_grid(k_layer_norm_wide<R>, dim3(static_cast<unsigned>(groups)), dim3(kBlock), x.template ptr<R>(), x.stride,
+                  g_per_tok, vec<R>(gain), vec<R>(bias), g, eps, a, out->template ptr<R>());
+    } else {
+      launch(k_layer_norm<R>, groups, x.template ptr<R>(), x.stride, vec<R>(gain), vec<R>(bias), x.n(), x.c, g, eps, a,
+             out->template ptr<R>());
+    }
     return out;
+  }
+
+  TensorPtr layer_norm_rotary(const TensorPtr& xp, const Param& gain, const Param& bias, float eps,
+                              const std::vector<float>& cos, const std::vector<float>& sin, int heads) override {
+    const CudaTensor& x = dev(xp);
+    const int g = static_cast<int>(gain.size());
+    const int pairs = x.c / heads / 2;
+    if (g == 64 && pairs == 32 && x.c == heads * 64 && static_cast<int>(cos.size()) == x.n() * pairs &&
+        x.offset % kVec == 0 && x.stride % kVec == 0) {
+      Ptr out = make(x.h, x.w, x.c);
+      constexpr int GL = 64 / kVec;
+      const long long total = static_cast<long long>(x.n()) * heads;
+      const long long per_block = 8LL * (32 / GL);
+      const long long blocks = (total + per_block - 1) / per_block;
+      g_profile.tag("ln_rotary c%d n %d", x.c, x.n());
+      launch_grid(k_ln_rotary_g64<R>, dim3(static_cast<unsigned>(blocks)), dim3(kBlock), x.template ptr<R>(), x.stride,
+                  vec<R>(gain), vec<R>(bias), table(cos), table(sin), x.n(), heads, eps, out->template ptr<R>());
+      return out;
+    }
+    return rotary(layer_norm(xp, gain, bias, eps), cos, sin, heads);
+  }
+
+  TensorPtr concat_norm(const TensorPtr& ap, const TensorPtr& bp, const Param& gain, const Param& bias, float eps) override {
+    const TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp);
+    const CudaTensor &a = dev(ac), &b = dev(bc);
+    const int g = static_cast<int>(gain.size());
+    if (a.n() == b.n() && g == b.c && a.c % kVec == 0 && b.c % (32 * kVec) == 0) {
+      const int nc = b.c / (32 * kVec);
+      if (nc == 1 || nc == 2 || nc == 4) {
+        Ptr out = make(a.h, a.w, a.c + b.c);
+        g_profile.tag("concat_norm c%d+%d n %d", a.c, b.c, a.n());
+        auto kern = nc == 1 ? k_concat_norm<R, 1> : nc == 2 ? k_concat_norm<R, 2> : k_concat_norm<R, 4>;
+        launch_grid(kern, dim3(static_cast<unsigned>((a.n() + 7) / 8)), dim3(kBlock), a.template ptr<R>(), b.template ptr<R>(),
+                    vec<R>(gain), vec<R>(bias), a.n(), a.c, b.c, eps, out->template ptr<R>());
+        return out;
+      }
+    }
+    return concat(ap, layer_norm(bp, gain, bias, eps));
   }
 
   TensorPtr gelu(const TensorPtr& xp) override { return unary(xp, kGelu, "gelu"); }
   TensorPtr relu(const TensorPtr& xp) override { return unary(xp, kRelu, "relu"); }
 
   TensorPtr add(const TensorPtr& ap, const TensorPtr& bp) override {
-    const CudaTensor &a = dev(ap), &b = dev(bp);
+    const TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp);
+    const CudaTensor &a = dev(ac), &b = dev(bc);
     if (a.size() != b.size()) fail("add: shape mismatch");
     Ptr out = make(a.h, a.w, a.c);
     g_profile.tag("add");
     const long long count = static_cast<long long>(a.size());
-    launch(k_add<R>, count, a.buf.template as<R>(), b.buf.template as<R>(), count, out->buf.template as<R>());
+    if (count % kVec == 0)
+      launch(k_add_vec<R>, count / kVec, a.template ptr<R>(), b.template ptr<R>(), count / kVec, out->template ptr<R>());
+    else
+      launch(k_add<R>, count, a.template ptr<R>(), b.template ptr<R>(), count, out->template ptr<R>());
     return out;
   }
 
   TensorPtr concat(const TensorPtr& ap, const TensorPtr& bp) override {
-    const CudaTensor &a = dev(ap), &b = dev(bp);
+    const TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp);
+    const CudaTensor &a = dev(ac), &b = dev(bc);
     if (a.n() != b.n()) fail("concat: shape mismatch");
     Ptr out = make(a.h, a.w, a.c + b.c);
     g_profile.tag("concat");
-    launch(k_copy_channels<R>, static_cast<long long>(a.n()) * a.c, a.buf.template as<R>(), a.n(), a.c, 0, a.c, 0, out->c,
-           out->buf.template as<R>());
-    launch(k_copy_channels<R>, static_cast<long long>(b.n()) * b.c, b.buf.template as<R>(), b.n(), b.c, 0, b.c, a.c, out->c,
-           out->buf.template as<R>());
+    if (a.c % kVec == 0 && b.c % kVec == 0) {
+      const int ca_v = a.c / kVec, cb_v = b.c / kVec;
+      launch_grid(k_concat_vec<R>, dim3((ca_v + cb_v + 31) / 32, (a.n() + 7) / 8), dim3(32, 8), a.template ptr<R>(),
+                  b.template ptr<R>(), a.n(), ca_v, cb_v, out->template ptr<R>());
+    } else {
+      launch(k_copy_channels<R>, static_cast<long long>(a.n()) * a.c, a.template ptr<R>(), a.n(), a.c, 0, a.c, 0, out->c,
+             out->template ptr<R>());
+      launch(k_copy_channels<R>, static_cast<long long>(b.n()) * b.c, b.template ptr<R>(), b.n(), b.c, 0, b.c, a.c, out->c,
+             out->template ptr<R>());
+    }
     return out;
   }
 
   TensorPtr slice(const TensorPtr& xp, int first, int count) override {
     const CudaTensor& x = dev(xp);
-    Ptr out = make(x.h, x.w, count);
-    g_profile.tag("slice");
-    launch(k_copy_channels<R>, static_cast<long long>(x.n()) * count, x.buf.template as<R>(), x.n(), x.c, first, count, 0,
-           count, out->buf.template as<R>());
-    return out;
+    if (first < 0 || count < 0 || first + count > x.c) fail("slice: range out of bounds");
+    return std::make_shared<CudaTensor>(x.buf, x.h, x.w, count, x.half, x.offset + first, x.stride);
   }
 
   TensorPtr pixel_unshuffle2(const TensorPtr& xp) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     Ptr out = make(x.h / 2, x.w / 2, x.c * 4);
     g_profile.tag("pixel_unshuffle2");
-    launch(k_pixel_unshuffle2<R>, static_cast<long long>(out->size()), x.buf.template as<R>(), x.h, x.w, x.c,
-           out->buf.template as<R>());
+    launch(k_pixel_unshuffle2<R>, static_cast<long long>(out->size()), x.template ptr<R>(), x.h, x.w, x.c,
+           out->template ptr<R>());
     return out;
   }
 
   TensorPtr resize(const TensorPtr& xp, int out_h, int out_w) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     Ptr out = make(out_h, out_w, x.c);
     g_profile.tag("resize");
-    launch(k_resize<R>, static_cast<long long>(out->size()), x.buf.template as<R>(), x.h, x.w, x.c, out_h, out_w,
-           out->buf.template as<R>());
+    if (x.c % kVec == 0) {
+      const int cv = x.c / kVec;
+      launch_grid(k_resize_vec<R>, dim3((cv + 31) / 32, (out_h * out_w + 7) / 8), dim3(32, 8), x.template ptr<R>(), x.h,
+                  x.w, x.c, out_h, out_w, out->template ptr<R>());
+    } else {
+      launch(k_resize<R>, static_cast<long long>(out->size()), x.template ptr<R>(), x.h, x.w, x.c, out_h, out_w,
+             out->template ptr<R>());
+    }
     return out;
   }
 
   TensorPtr l2_normalize(const TensorPtr& xp) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     Ptr out = make(x.h, x.w, x.c);
     g_profile.tag("l2_normalize");
-    launch(k_l2_normalize<R>, x.n(), x.buf.template as<R>(), x.n(), x.c, out->buf.template as<R>());
+    const int chunks = x.c % kVec == 0 ? x.c / kVec : 0;
+    if (chunks > 0 && chunks <= 32 && (chunks & (chunks - 1)) == 0) {
+      const long long per_block = 8LL * (32 / chunks);
+      const long long blocks = (x.n() + per_block - 1) / per_block;
+      launch_grid(k_l2_normalize_vec<R>, dim3(static_cast<unsigned>(blocks)), dim3(kBlock), x.template ptr<R>(), x.n(),
+                  x.c, chunks, out->template ptr<R>());
+    } else {
+      launch(k_l2_normalize<R>, x.n(), x.template ptr<R>(), x.n(), x.c, out->template ptr<R>());
+    }
     return out;
   }
 
@@ -1832,8 +2831,15 @@ class CudaOps : public Ops {
     if (static_cast<int>(cos.size()) != x.n() * pairs) fail("rotary: shape mismatch");
     Ptr out = make(x.h, x.w, x.c);
     g_profile.tag("rotary");
-    launch(k_rotary<R>, static_cast<long long>(x.n()) * heads * pairs, x.buf.template as<R>(), table(cos), table(sin), x.n(),
-           heads, pairs, out->buf.template as<R>());
+    constexpr int VP = kVec / 2;
+    if (pairs % VP == 0 && x.offset % kVec == 0 && x.stride % kVec == 0) {
+      const int cpt = heads * (pairs / VP);
+      launch_grid(k_rotary_vec<R, float>, dim3((cpt + 31) / 32, (x.n() + 7) / 8), dim3(32, 8), x.template ptr<R>(),
+                  x.stride, table(cos), table(sin), x.n(), heads, pairs, out->template ptr<R>());
+    } else {
+      launch(k_rotary<R>, static_cast<long long>(x.n()) * heads * pairs, x.template ptr<R>(), x.stride, table(cos),
+             table(sin), x.n(), heads, pairs, out->template ptr<R>());
+    }
     return out;
   }
 
@@ -1843,15 +2849,31 @@ class CudaOps : public Ops {
     const int P = q.n(), S = k.n(), d = q.c / heads;
     Ptr out = make(q.h, q.w, q.c);
     // Without the logits buffer, on the tensor cores (see k_flash).
-    if (flash_ && (d == 64 || d == 96) && (kHalf ? tensor_ != 0 : split_) && q.c % 8 == 0 && k.c % 8 == 0 && v.c % 8 == 0) {
+    const bool aligned8 = q.offset % 8 == 0 && q.stride % 8 == 0 && k.offset % 8 == 0 && k.stride % 8 == 0 &&
+                          v.offset % 8 == 0 && v.stride % 8 == 0;
+    if (flash_ && (d == 64 || d == 96) && (kHalf ? tensor_ != 0 : split_) && aligned8) {
       g_profile.tag("attention P %d S %d", P, S);
-      // 64 channels: 16 warps measured fastest (8: 3 % slower, 4: 15 %). 96 (LighterGlue): 8, whose 255
-      // registers a thread hold its larger tiles.
-      const int wq = flash_ == 4 || flash_ == 8 || flash_ == 16 ? flash_ : d == 64 ? 16 : 8;
+      // Auto (flash_ == 1): for d=64 FP16, 8 warps x 2 blocks/SM with KT=32 (18 KB smem, 0 spills) is fastest
+      // when blocks fill the GPU; for d=64 FP32 and d=96, 8 warps (0 spills) drops to 4 for small P * heads.
+      if (d == 64 && kHalf && flash_ == 1 && ((P + 127) / 128) * heads >= 24) {
+        static const bool init = (prefer_shared(k_flash<R, 8, 2, 64, 4>), true);
+        (void)init;
+        launch_grid(k_flash<R, 8, 2, 64, 4>, dim3((P + 127) / 128, heads), dim3(256), q.template ptr<R>(), k.template ptr<R>(),
+                    v.template ptr<R>(), P, S, q.stride, k.stride, v.stride, q.c, out->template ptr<R>());
+        return out;
+      }
+      int wq;
+      if (flash_ == 4 || flash_ == 8 || flash_ == 16) {
+        wq = flash_;
+      } else {
+        wq = 8;
+        const int min_blocks = d == 64 ? 24 : 36;
+        if (((P + 127) / 128) * heads < min_blocks) wq = 4;
+      }
       auto kern = d == 64 ? (wq == 4 ? k_flash<R, 4, 1, 64> : wq == 8 ? k_flash<R, 8, 1, 64> : k_flash<R, 16, 1, 64>)
                           : (wq == 4 ? k_flash<R, 4, 1, 96> : wq == 8 ? k_flash<R, 8, 1, 96> : k_flash<R, 16, 1, 96>);
-      launch_grid(kern, dim3((P + 16 * wq - 1) / (16 * wq), heads), dim3(32 * wq), q.buf.template as<R>(), k.buf.template as<R>(),
-                  v.buf.template as<R>(), P, S, q.c, k.c, v.c, q.c, out->buf.template as<R>());
+      launch_grid(kern, dim3((P + 16 * wq - 1) / (16 * wq), heads), dim3(32 * wq), q.template ptr<R>(), k.template ptr<R>(),
+                  v.template ptr<R>(), P, S, q.stride, k.stride, v.stride, q.c, out->template ptr<R>());
       return out;
     }
     // k_flash masks the source tokens past S; the path through the logits buffer needs whole tiles.
@@ -1861,52 +2883,61 @@ class CudaOps : public Ops {
     JMT_CUDA_CHECK(cudaMemset(tops.template as<int>(), 0x80, static_cast<size_t>(heads) * P * sizeof(int)));  // below any float
     Gemm a{}, b{};
     a.n = P, a.cin = d, a.cout = S, a.scale = 1.0f / std::sqrt(static_cast<float>(d));
-    a.x_row = q.c, a.x_batch = d;
-    a.w_in = 1, a.w_out = k.c, a.w_batch = d;
+    a.x_row = q.stride, a.x_batch = d;
+    a.w_in = 1, a.w_out = k.stride, a.w_batch = d;
     a.o_row = S, a.o_batch = static_cast<long long>(P) * S;
     b.n = P, b.cin = S, b.cout = d, b.scale = 1.0f;
     b.x_row = S, b.x_batch = static_cast<long long>(P) * S;
-    b.w_in = v.c, b.w_out = 1, b.w_batch = d;
+    b.w_in = v.stride, b.w_out = 1, b.w_batch = d;
     b.o_row = q.c, b.o_batch = d;
     if constexpr (kHalf) {
-      if (tensor_fits(a) && tensor_fits(b)) {
+      if (q.offset % 4 == 0 && k.offset % 4 == 0 && v.offset % 4 == 0 && tensor_fits(a) && tensor_fits(b)) {
         // Tensor cores: logits as half, relative to the largest of every 32 (see k_gemm_tc).
         Buffer logits(pool_, static_cast<size_t>(heads) * P * S * sizeof(__half));
         Buffer group_top(pool_, static_cast<size_t>(heads) * P * ((S + 31) / 32) * sizeof(float));
         a.group_top = b.group_top = group_top.template as<float>();
         g_profile.tag("attention logits P %d S %d", P, S);
-        gemm_tc<kTops>(q.buf.template as<__half>(), k.buf.template as<__half>(), nullptr, tops.template as<int>(), a,
+        gemm_tc<kTops>(q.template ptr<__half>(), k.template ptr<__half>(), nullptr, tops.template as<int>(), a,
                        logits.template as<__half>(), heads);
         g_profile.tag("attention values P %d S %d", P, S);
-        gemm_tc<kSoftmax>(logits.template as<__half>(), v.buf.template as<__half>(), nullptr, tops.template as<int>(), b,
-                          out->buf.template as<__half>(), heads);
+        gemm_tc<kSoftmax>(logits.template as<__half>(), v.template ptr<__half>(), nullptr, tops.template as<int>(), b,
+                          out->template ptr<__half>(), heads);
         return out;
       }
     }
     Buffer logits(pool_, static_cast<size_t>(heads) * P * S * sizeof(float));  // float in both modes
     g_profile.tag("attention logits P %d S %d", P, S);
-    gemm<kTops>(q.buf.template as<R>(), k.buf.template as<R>(), nullptr, tops.template as<int>(), a,
+    gemm<kTops>(q.template ptr<R>(), k.template ptr<R>(), nullptr, tops.template as<int>(), a,
                 logits.template as<float>(), heads);
     g_profile.tag("attention values P %d S %d", P, S);
-    gemm<kSoftmax>(logits.template as<float>(), v.buf.template as<R>(), nullptr, tops.template as<int>(), b,
-                   out->buf.template as<R>(), heads);
+    gemm<kSoftmax>(logits.template as<float>(), v.template ptr<R>(), nullptr, tops.template as<int>(), b,
+                   out->template ptr<R>(), heads);
     return out;
   }
 
   TensorPtr rotary_keypoints(const TensorPtr& xp, const TensorPtr& cosp, const TensorPtr& sinp, int heads) override {
-    const CudaTensor &x = dev(xp), &c = dev(cosp), &sn = dev(sinp);
+    const TensorPtr cc = ensure_contiguous(cosp), snc = ensure_contiguous(sinp);
+    const CudaTensor &x = dev(xp), &c = dev(cc), &sn = dev(snc);
     const int pairs = x.c / heads / 2;
     if (c.n() != x.n() || c.c != pairs || sn.n() != x.n() || sn.c != pairs || c.half != x.half || sn.half != x.half)
       fail("rotary_keypoints: shape mismatch");
     Ptr out = make(x.h, x.w, x.c);
     g_profile.tag("rotary");
-    launch(k_rotary_t<R>, static_cast<long long>(x.n()) * heads * pairs, x.buf.template as<R>(), c.buf.template as<R>(),
-           sn.buf.template as<R>(), x.n(), heads, pairs, out->buf.template as<R>());
+    constexpr int VP = kVec / 2;
+    if (pairs % VP == 0 && x.offset % kVec == 0 && x.stride % kVec == 0) {
+      const int cpt = heads * (pairs / VP);
+      launch_grid(k_rotary_vec<R, R>, dim3((cpt + 31) / 32, (x.n() + 7) / 8), dim3(32, 8), x.template ptr<R>(), x.stride,
+                  c.template ptr<R>(), sn.template ptr<R>(), x.n(), heads, pairs, out->template ptr<R>());
+    } else {
+      launch(k_rotary_t<R>, static_cast<long long>(x.n()) * heads * pairs, x.template ptr<R>(), x.stride,
+             c.template ptr<R>(), sn.template ptr<R>(), x.n(), heads, pairs, out->template ptr<R>());
+    }
     return out;
   }
 
   TensorPtr gather_rows(const TensorPtr& xp, const std::vector<int>& rows) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     const int count = static_cast<int>(rows.size());
     for (int r : rows)
       if (r < 0 || r >= x.n()) fail("gather_rows: index out of range");
@@ -1915,8 +2946,14 @@ class CudaOps : public Ops {
     Buffer idx(pool_, rows.size() * sizeof(int));
     idx.upload(rows.data(), rows.size() * sizeof(int));
     g_profile.tag("gather");
-    launch(k_gather_rows<R>, static_cast<long long>(count) * x.c, x.buf.template as<R>(), idx.template as<int>(), x.c, count,
-           out->buf.template as<R>());
+    if (x.c % kVec == 0) {
+      const int cv = x.c / kVec;
+      launch_grid(k_gather_rows_vec<R>, dim3((cv + 31) / 32, (count + 7) / 8), dim3(32, 8), x.template ptr<R>(),
+                  idx.template as<int>(), cv, count, out->template ptr<R>());
+    } else {
+      launch(k_gather_rows<R>, static_cast<long long>(count) * x.c, x.template ptr<R>(), idx.template as<int>(), x.c, count,
+             out->template ptr<R>());
+    }
     return out;
   }
 
@@ -1924,7 +2961,9 @@ class CudaOps : public Ops {
   void assignment(const TensorPtr& ap, const TensorPtr& bp, const TensorPtr& zap, const TensorPtr& zbp,
                   std::vector<int>* best0, std::vector<float>* max0, std::vector<int>* best1,
                   std::vector<float>* max1) override {
-    const CudaTensor &a = dev(ap), &b = dev(bp), &za = dev(zap), &zb = dev(zbp);
+    const TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp), zac = ensure_contiguous(zap),
+                    zbc = ensure_contiguous(zbp);
+    const CudaTensor &a = dev(ac), &b = dev(bc), &za = dev(zac), &zb = dev(zbc);
     const int M = a.n(), N = b.n(), d = a.c;
     if (b.c != d || za.n() != M || zb.n() != N || za.c != 1 || zb.c != 1) fail("assignment: shape mismatch");
     best0->assign(M, -1), max0->assign(M, -INFINITY), best1->assign(N, -1), max1->assign(N, -INFINITY);
@@ -1935,35 +2974,50 @@ class CudaOps : public Ops {
     g.n = M, g.cin = d, g.cout = N, g.scale = 1.0f / std::sqrt(static_cast<float>(d));
     g.x_row = d, g.w_in = 1, g.w_out = d, g.o_row = N;
     g_profile.tag("assignment M %d N %d", M, N);
-    gemm<kPlain>(a.buf.template as<R>(), b.buf.template as<R>(), nullptr, nullptr, g, s.template as<float>(), 1);
+    gemm<kPlain>(a.template ptr<R>(), b.template ptr<R>(), nullptr, nullptr, g, s.template as<float>(), 1);
     Buffer row_lse(pool_, M * sizeof(float)), col_lse(pool_, N * sizeof(float));
+    Buffer ls0(pool_, M * sizeof(float)), ls1(pool_, N * sizeof(float));
     Buffer arg0(pool_, M * sizeof(int)), val0(pool_, M * sizeof(float)), arg1(pool_, N * sizeof(int)), val1(pool_, N * sizeof(float));
     const float* sp = s.template as<float>();
-    launch_grid(k_lse_rows, dim3((M + 7) / 8), dim3(kBlock), sp, M, N, row_lse.template as<float>());
-    launch(k_lse_cols, N, sp, M, N, col_lse.template as<float>());
-    launch_grid(k_best_rows<R>, dim3((M + 7) / 8), dim3(kBlock), sp, M, N, row_lse.template as<float>(),
-                col_lse.template as<float>(), za.buf.template as<R>(), zb.buf.template as<R>(), arg0.template as<int>(),
+    launch_grid(k_lse_rows<R>, dim3((M + 7) / 8), dim3(kBlock), sp, za.template ptr<R>(), M, N, row_lse.template as<float>(),
+                ls0.template as<float>());
+    launch_grid(k_lse_cols_tiled<R>, dim3((N + 31) / 32), dim3(32, 8), sp, zb.template ptr<R>(), M, N,
+                col_lse.template as<float>(), ls1.template as<float>());
+    launch_grid(k_best_rows, dim3((M + 7) / 8), dim3(kBlock), sp, M, N, row_lse.template as<float>(),
+                col_lse.template as<float>(), ls0.template as<float>(), ls1.template as<float>(), arg0.template as<int>(),
                 val0.template as<float>());
-    launch(k_best_cols<R>, N, sp, M, N, row_lse.template as<float>(), col_lse.template as<float>(), za.buf.template as<R>(),
-           zb.buf.template as<R>(), arg1.template as<int>(), val1.template as<float>());
-    arg0.download(best0->data(), M * sizeof(int)), val0.download(max0->data(), M * sizeof(float));
-    arg1.download(best1->data(), N * sizeof(int)), val1.download(max1->data(), N * sizeof(float));
+    launch_grid(k_best_cols_tiled, dim3((N + 31) / 32), dim3(32, 8), sp, M, N, row_lse.template as<float>(),
+                col_lse.template as<float>(), ls0.template as<float>(), ls1.template as<float>(), arg1.template as<int>(),
+                val1.template as<float>());
+    arg0.download_async(best0->data(), M * sizeof(int));
+    val0.download_async(max0->data(), M * sizeof(float));
+    arg1.download_async(best1->data(), N * sizeof(int));
+    val1.download_async(max1->data(), N * sizeof(float));
+    JMT_CUDA_CHECK(cudaStreamSynchronize(0));
   }
 
   TensorPtr sample(const TensorPtr& xp, const float* pts, int n) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     Buffer p(pool_, static_cast<size_t>(n) * 2 * sizeof(float));
     p.upload(pts, static_cast<size_t>(n) * 2 * sizeof(float));
     Ptr out = make(1, n, x.c);
     g_profile.tag("sample");
-    launch(k_sample<R>, static_cast<long long>(n) * x.c, x.buf.template as<R>(), p.template as<float>(), x.h, x.w, x.c, n,
-           out->buf.template as<R>());
+    if (x.c % kVec == 0) {
+      const int cv = x.c / kVec;
+      launch_grid(k_sample_vec<R>, dim3((cv + 31) / 32, (n + 7) / 8), dim3(32, 8), x.template ptr<R>(), p.template as<float>(),
+                  x.h, x.w, x.c, n, out->template ptr<R>());
+    } else {
+      launch(k_sample<R>, static_cast<long long>(n) * x.c, x.template ptr<R>(), p.template as<float>(), x.h, x.w, x.c, n,
+             out->template ptr<R>());
+    }
     return out;
   }
 
   void readout(const TensorPtr& queryp, const TensorPtr& searchp, float temperature, std::vector<float>* coarse,
                std::vector<float>* mass) override {
-    const CudaTensor &query = dev(queryp), &search = dev(searchp);
+    const TensorPtr qc = ensure_contiguous(queryp), sc = ensure_contiguous(searchp);
+    const CudaTensor &query = dev(qc), &search = dev(sc);
     const int N = query.n(), P = search.n(), d = query.c, h = search.h, w = search.w;
     coarse->assign(static_cast<size_t>(N) * 2, 0.0f);
     mass->assign(N, 0.0f);
@@ -1975,7 +3029,7 @@ class CudaOps : public Ops {
     a.n = N, a.cin = d, a.cout = P, a.scale = temperature;
     a.x_row = d, a.w_in = 1, a.w_out = d, a.o_row = P;
     g_profile.tag("readout logits N %d P %d", N, P);
-    gemm<kPlain>(query.buf.template as<R>(), search.buf.template as<R>(), nullptr, nullptr, a, dev_logits.template as<float>(), 1);
+    gemm<kPlain>(query.template ptr<R>(), search.template ptr<R>(), nullptr, nullptr, a, dev_logits.template as<float>(), 1);
     std::vector<float> logits(static_cast<size_t>(N) * P);
     dev_logits.download(logits.data(), logits.size() * sizeof(float));
     const int parts = std::min(threads_, N);
@@ -1996,7 +3050,8 @@ class CudaOps : public Ops {
 
   void readout_device(const TensorPtr& queryp, const TensorPtr& searchp, float temperature, TensorPtr* coarse,
                       TensorPtr* mass) override {
-    const CudaTensor &query = dev(queryp), &search = dev(searchp);
+    const TensorPtr qc = ensure_contiguous(queryp), sc = ensure_contiguous(searchp);
+    const CudaTensor &query = dev(qc), &search = dev(sc);
     const int N = query.n(), P = search.n(), d = query.c;
     if (d % 16 != 0) fail("readout: the number of channels must be a multiple of 16");
     auto c = std::make_shared<CudaTensor>(pool_, 1, N, 2, false), m = std::make_shared<CudaTensor>(pool_, 1, N, 1, false);
@@ -2007,21 +3062,28 @@ class CudaOps : public Ops {
     a.n = N, a.cin = d, a.cout = P, a.scale = temperature;
     a.x_row = d, a.w_in = 1, a.w_out = d, a.o_row = P;
     g_profile.tag("readout logits N %d P %d", N, P);
-    gemm<kPlain>(query.buf.template as<R>(), search.buf.template as<R>(), nullptr, nullptr, a, logits.template as<float>(), 1);
+    gemm<kPlain>(query.template ptr<R>(), search.template ptr<R>(), nullptr, nullptr, a, logits.template as<float>(), 1);
     g_profile.tag("readout N %d P %d", N, P);
     launch_grid(k_readout, dim3((N + 7) / 8), dim3(kBlock), logits.template as<float>(), N, search.h, search.w,
-                c->buf.template as<float>(), m->buf.template as<float>());
+                c->template ptr<float>(), m->template ptr<float>());
   }
 
   TensorPtr sample_at(const TensorPtr& xp, const TensorPtr& ptsp) override {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     const CudaTensor& pts = static_cast<const CudaTensor&>(*ptsp);
-    if (pts.half || pts.c != 2) fail("sample_at: points must be a float tensor of pairs");
+    if (pts.half || pts.c != 2 || !pts.is_contiguous()) fail("sample_at: points must be a float tensor of pairs");
     const int n = pts.n();
     Ptr out = make(1, n, x.c);
     g_profile.tag("sample");
-    launch(k_sample<R>, static_cast<long long>(n) * x.c, x.buf.template as<R>(), pts.buf.template as<float>(), x.h, x.w, x.c, n,
-           out->buf.template as<R>());
+    if (x.c % kVec == 0) {
+      const int cv = x.c / kVec;
+      launch_grid(k_sample_vec<R>, dim3((cv + 31) / 32, (n + 7) / 8), dim3(32, 8), x.template ptr<R>(),
+                  pts.template ptr<float>(), x.h, x.w, x.c, n, out->template ptr<R>());
+    } else {
+      launch(k_sample<R>, static_cast<long long>(n) * x.c, x.template ptr<R>(), pts.template ptr<float>(), x.h, x.w, x.c, n,
+             out->template ptr<R>());
+    }
     return out;
   }
 
@@ -2032,6 +3094,17 @@ class CudaOps : public Ops {
 
  private:
   static int act_code(Act a) { return a == Act::Gelu ? kGelu : a == Act::Relu ? kRelu : kNoAct; }
+
+  // Materializes a strided slice view into a contiguous tensor when an op requires contiguous input.
+  TensorPtr ensure_contiguous(const TensorPtr& xp) {
+    const CudaTensor& x = dev(xp);
+    if (x.is_contiguous()) return xp;
+    Ptr out = make(x.h, x.w, x.c);
+    g_profile.tag("slice_copy");
+    launch(k_copy_channels<R>, static_cast<long long>(x.n()) * x.c, x.buf->template as<R>(), x.n(), x.stride, x.offset, x.c, 0,
+           x.c, out->template ptr<R>());
+    return out;
+  }
 
   // Device copy of a table the caller keeps unchanged at one address (the rotary cos and sin, see
   // Ops::rotary), made on first use.
@@ -2051,10 +3124,18 @@ class CudaOps : public Ops {
   }
   Ptr make(int h, int w, int c) { return std::make_shared<CudaTensor>(pool_, h, w, c, kHalf); }
 
-  // Host floats -> the storage type, on the device.
+  // Host floats -> the storage type, on the device. For FP16, large uploads convert on the GPU instead of CPU.
   void store(const float* src, size_t n, Buffer& dst) {
     if (!kHalf) {
       dst.upload(src, n * sizeof(float));
+      return;
+    }
+    if (n >= 1024) {
+      Buffer tmp(pool_, n * sizeof(float));
+      tmp.upload(src, n * sizeof(float));
+      g_profile.tag("upload");
+      const long long count = static_cast<long long>(n);
+      launch(k_f32_to_f16, (count >> 2) + ((count & 3) != 0 ? 1 : 0), tmp.template as<float>(), count, dst.template as<__half>());
       return;
     }
     std::vector<uint16_t> bits(n);
@@ -2096,9 +3177,15 @@ class CudaOps : public Ops {
   template <int MODE, typename X, typename W, typename O>
   void gemm(const X* x, const W* w, const float* bias, int* tops, Gemm a, O* out, int batches) {
     a.vec = a.o_row % 4 == 0 && a.o_batch % 4 == 0;
-    // FP16: the tensor-core kernel, where its limits allow (attention calls it itself).
+    // FP16: direct mma.sync kernel first (w_in == 1, 16-byte aligned), then WMMA fallback.
     if constexpr (MODE == kPlain && std::is_same<W, __half>::value && std::is_same<X, __half>::value) {
+      if (mma_fits(a, x, w)) return gemm_mma(x, w, bias, a, out, batches);
       if (tensor_fits(a)) return gemm_tc<kPlain>(x, w, bias, tops, a, out, batches);
+    }
+    // FP32: split-FP16 tensor-core GEMM for dynamic w (readout logits, assignment similarity).
+    if constexpr (MODE == kPlain && std::is_same<X, float>::value && std::is_same<W, float>::value &&
+                  std::is_same<O, float>::value) {
+      if (split_fits_f32(a, x, w)) return gemm_split<false>(x, w, 0, bias, a, out, batches);
     }
     const bool narrow = a.cout <= 64;
     const int bx = narrow ? 8 : 16, by = narrow ? 32 : 16;
@@ -2107,6 +3194,113 @@ class CudaOps : public Ops {
     else if (narrow) launch_grid(k_gemm<X, W, O, 8, 8, 16, 8, 32, MODE>, grid, block, x, w, bias, tops, a, out);
     else if (chunk_ == 8) launch_grid(k_gemm<X, W, O, 8, 8, 8, 16, 16, MODE>, grid, block, x, w, bias, tops, a, out);
     else launch_grid(k_gemm<X, W, O, 8, 8, 16, 16, 16, MODE>, grid, block, x, w, bias, tops, a, out);
+  }
+
+  bool split_product(int n, int in_c, int out_c) const {
+    return !kHalf && split_ && tensor_ && n >= 16 && out_c >= 16 && in_c % 16 == 0;
+  }
+  bool split_fits_f32(const Gemm& a, const float* x, const float* w) const {
+    const bool aligned = (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(w) & 15) == 0;
+    return split_ && tensor_ && aligned && a.w_in == 1 && a.cin % 16 == 0 && a.x_row % 4 == 0 && a.x_batch % 4 == 0 &&
+           a.w_out % 4 == 0 && a.w_batch % 4 == 0 && a.n >= 16 && a.cout >= 16;
+  }
+
+  template <typename Kernel>
+  static void prefer_shared(Kernel k) {
+    cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    cudaGetLastError();  // ignore if device doesn't support carveout hint
+  }
+
+  template <bool PRE_SPLIT, int BM, int BN, int BK, int WM, int WN>
+  void launch_split(const float* x, const void* w, long long w_lo_off, const float* bias, Gemm a, float* out, int batches) {
+    const dim3 grid((a.cout + BN - 1) / BN, (a.n + BM - 1) / BM, batches);
+    const dim3 block((BM / WM) * (BN / WN) * 32);
+    if (a.act == kGelu) {
+      static const bool init = (prefer_shared(k_gemm_split<PRE_SPLIT, BM, BN, BK, WM, WN, kGelu>), true);
+      (void)init;
+      launch_grid(k_gemm_split<PRE_SPLIT, BM, BN, BK, WM, WN, kGelu>, grid, block, x, w, w_lo_off, bias, a, out);
+    } else if (a.act == kRelu) {
+      static const bool init = (prefer_shared(k_gemm_split<PRE_SPLIT, BM, BN, BK, WM, WN, kRelu>), true);
+      (void)init;
+      launch_grid(k_gemm_split<PRE_SPLIT, BM, BN, BK, WM, WN, kRelu>, grid, block, x, w, w_lo_off, bias, a, out);
+    } else {
+      static const bool init = (prefer_shared(k_gemm_split<PRE_SPLIT, BM, BN, BK, WM, WN, kNoAct>), true);
+      (void)init;
+      launch_grid(k_gemm_split<PRE_SPLIT, BM, BN, BK, WM, WN, kNoAct>, grid, block, x, w, w_lo_off, bias, a, out);
+    }
+  }
+
+  template <bool PRE_SPLIT>
+  void gemm_split(const float* x, const void* w, long long w_lo_off, const float* bias, Gemm a, float* out, int batches) {
+    // 64x64 (4 warps, 16 KB XOR-swizzled smem for BK=32 -> 4 blocks/SM, zero spills) hits ~4.5 T on Turing.
+    if (a.cin % 32 == 0) launch_split<PRE_SPLIT, 64, 64, 32, 32, 32>(x, w, w_lo_off, bias, a, out, batches);
+    else launch_split<PRE_SPLIT, 64, 64, 16, 32, 32>(x, w, w_lo_off, bias, a, out, batches);
+  }
+
+  template <typename At>
+  const __half* matrix_split(const Param& p, int in_c, int out_c, At at) {
+    const auto key = std::make_pair(p.data, 10);
+    auto it = params_.find(key);
+    if (it != params_.end()) return static_cast<const __half*>(it->second);
+    const size_t n = static_cast<size_t>(in_c) * out_c;
+    std::vector<uint16_t> bits(2 * n);
+    uint16_t* hi = bits.data();
+    uint16_t* lo = bits.data() + n;
+    for (int o = 0; o < out_c; ++o) {
+      for (int i = 0; i < in_c; ++i) {
+        const float v = at(o, i);
+        const uint16_t h = float_to_half(v);
+        const float hf = half_to_float(h);
+        const size_t idx = static_cast<size_t>(o) * in_c + i;
+        hi[idx] = h;
+        lo[idx] = float_to_half(v - hf);
+      }
+    }
+    void* d = nullptr;
+    JMT_CUDA_CHECK(cudaMalloc(&d, std::max<size_t>(2 * n, 8) * sizeof(__half)));
+    params_[key] = d;
+    JMT_CUDA_CHECK(cudaMemcpy(d, bits.data(), 2 * n * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    return static_cast<const __half*>(d);
+  }
+
+  bool mma_fits(const Gemm& a, const __half* x, const __half* w) const {
+    const bool aligned = (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(w) & 15) == 0;
+    return tensor_ && mma_mode_ != 0 && aligned && a.w_in == 1 && a.cin % 16 == 0 && a.x_row % 8 == 0 &&
+           a.x_batch % 8 == 0 && a.w_out % 8 == 0 && a.w_batch % 8 == 0;
+  }
+
+  template <typename O, int BM, int BN, int BK, int WM, int WN>
+  void launch_mma(const __half* x, const __half* w, const float* bias, Gemm a, O* out, int batches) {
+    const dim3 grid((a.cout + BN - 1) / BN, (a.n + BM - 1) / BM, batches);
+    const dim3 block((BM / WM) * (BN / WN) * 32);
+    if (a.act == kGelu) {
+      static const bool init = (prefer_shared(k_gemm_mma<O, BM, BN, BK, WM, WN, kGelu>), true);
+      (void)init;
+      launch_grid(k_gemm_mma<O, BM, BN, BK, WM, WN, kGelu>, grid, block, x, w, bias, a, out);
+    } else if (a.act == kRelu) {
+      static const bool init = (prefer_shared(k_gemm_mma<O, BM, BN, BK, WM, WN, kRelu>), true);
+      (void)init;
+      launch_grid(k_gemm_mma<O, BM, BN, BK, WM, WN, kRelu>, grid, block, x, w, bias, a, out);
+    } else {
+      static const bool init = (prefer_shared(k_gemm_mma<O, BM, BN, BK, WM, WN, kNoAct>), true);
+      (void)init;
+      launch_grid(k_gemm_mma<O, BM, BN, BK, WM, WN, kNoAct>, grid, block, x, w, bias, a, out);
+    }
+  }
+
+  template <typename O>
+  void gemm_mma(const __half* x, const __half* w, const float* bias, Gemm a, O* out, int batches) {
+    // XOR-swizzled 64x128x32 (24 KB, 2 blocks/SM) for large wide shapes, 64x64x32 (16 KB, 4 blocks/SM)
+    // for smaller grids / narrow outputs, and 64x64x16 fallback when cin % 32 != 0.
+    const bool k32 = a.cin % 32 == 0;
+    const long long wide_blocks = static_cast<long long>((a.cout + 127) / 128) * ((a.n + 63) / 64) * batches;
+    if (!k32) {
+      launch_mma<O, 64, 64, 16, 32, 32>(x, w, bias, a, out, batches);
+    } else if (wide_blocks < 72 || a.cout <= 96 || a.n <= 256) {
+      launch_mma<O, 64, 64, 32, 32, 32>(x, w, bias, a, out, batches);
+    } else {
+      launch_mma<O, 64, 128, 32, 32, 32>(x, w, bias, a, out, batches);
+    }
   }
 
   // Whether k_gemm_tc can run this product (see its limits).
@@ -2129,7 +3323,7 @@ class CudaOps : public Ops {
   // Weights of a product as (in, out), or as (out, in) for the tensor-core kernel, which wants the
   // columns contiguous. at(o, i): the weight of input i for output o.
   bool tensor_product(int n, int in_c, int out_c) const {
-    return kHalf && tensor_ && n >= 32 && out_c >= 32 && in_c % 32 == 0;
+    return kHalf && tensor_ && n >= 16 && out_c >= 16 && in_c % 16 == 0;
   }
   template <typename At>
   const R* matrix(const Param& p, int in_c, int out_c, bool by_output, At at) {
@@ -2141,31 +3335,39 @@ class CudaOps : public Ops {
   }
 
   // out (h * w, out_c) = act(x (h * w, in_c) * W + bias) + residual; W as `matrix` made it.
-  TensorPtr product(const R* x, int h, int w, int in_c, const R* weights, bool by_output, const Param* bias, int out_c,
-                    int act, const R* residual) {
+  TensorPtr product(const R* x, int h, int w, int in_c, int x_stride, int x_offset, const R* weights, bool by_output,
+                    const Param* bias, int out_c, int act, const R* residual) {
     Ptr out = make(h, w, out_c);
     const int n = h * w;
     const float* b = bias ? vec<float>(*bias) : nullptr;
-    if (!by_output && (out_c < 32 || n < 32 || in_c % 16 != 0)) {
-      launch(k_linear_small<R, R>, static_cast<long long>(n) * out_c, x, weights, b, n, in_c, out_c, 1.0f, act, residual,
-             out->buf.template as<R>());
+    if (by_output && out_c <= 8 && in_c % kVec == 0 && x_offset % kVec == 0 && x_stride % kVec == 0) {
+      const long long total = static_cast<long long>(n) * out_c;
+      launch_grid(k_matvec<R, R>, dim3(static_cast<unsigned>((total + 7) / 8)), dim3(kBlock), x, x_stride, weights, b, n,
+                  in_c, out_c, 1.0f, act, residual, out->template ptr<R>());
+    } else if (!by_output && (out_c < 32 || n < 32 || in_c % 16 != 0)) {
+      launch(k_linear_small<R, R>, static_cast<long long>(n) * out_c, x, x_stride, weights, b, n, in_c, out_c, 1.0f, act,
+             residual, out->template ptr<R>());
     } else {
       Gemm a{};
       a.n = n, a.cin = in_c, a.cout = out_c, a.scale = 1.0f;
-      a.x_row = in_c, a.o_row = out_c;
+      a.x_row = x_stride, a.o_row = out_c;
       a.w_in = by_output ? 1 : out_c, a.w_out = by_output ? in_c : 1;
       a.act = act, a.residual = residual;
-      gemm<kPlain>(x, weights, b, nullptr, a, out->buf.template as<R>(), 1);
+      gemm<kPlain>(x, weights, b, nullptr, a, out->template ptr<R>(), 1);
     }
     return out;
   }
 
   TensorPtr unary(const TensorPtr& xp, int op, const char* name) {
-    const CudaTensor& x = dev(xp);
+    const TensorPtr xc = ensure_contiguous(xp);
+    const CudaTensor& x = dev(xc);
     Ptr out = make(x.h, x.w, x.c);
     g_profile.tag("%s", name);
     const long long count = static_cast<long long>(x.size());
-    launch(k_unary<R>, count, x.buf.template as<R>(), count, op, out->buf.template as<R>());
+    if (count % kVec == 0)
+      launch(k_unary_vec<R>, count / kVec, x.template ptr<R>(), count / kVec, op, out->template ptr<R>());
+    else
+      launch(k_unary<R>, count, x.template ptr<R>(), count, op, out->template ptr<R>());
     return out;
   }
 
@@ -2178,10 +3380,11 @@ class CudaOps : public Ops {
   };
   std::map<const float*, std::unique_ptr<Table>> tables_;
   bool readout_device_ = true;  // JMT_CUDA_READOUT=0: the read-out's selection on host threads
-  int flash_ = 16;              // JMT_CUDA_FLASH: warps per attention block; 0 = attention through the logits buffer
+  int flash_ = 1;               // JMT_CUDA_FLASH: 0 = logits buffer, 1 = auto, or explicit warps (4, 8, 16)
   bool split_ = true;           // JMT_CUDA_SPLIT=0: FP32 attention through the float logits buffer
   int chunk_ = 8, threads_ = 1;
-  int tensor_ = 1;  // FP16: use the tensor cores (JMT_CUDA_TENSOR=0 turns them off)
+  int tensor_ = 1;    // FP16: use the tensor cores (JMT_CUDA_TENSOR=0 turns them off)
+  int mma_mode_ = 1;  // JMT_CUDA_MMA=0: fall back to legacy WMMA k_gemm_tc
 };
 
 }  // namespace
