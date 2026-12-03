@@ -18,8 +18,8 @@ and 4 layers:
 
 | | Metal FP32 | pairs/s | Metal FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CPU | pairs/s | PyTorch MPS FP32 | pairs/s | PyTorch MPS FP16 | pairs/s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Fixed depth | 48 | 21 | 16 | 63 | 69 | 14 | 47 | 21 | 900 | 1.1 | 75 | 13 | 60 | 17 |
-| Adaptive | 23 to 38 | 26 to 43 | 10 to 16 | 63 to 100 | 32 to 52 | 19 to 31 | 22 to 37 | 27 to 45 | 333 to 561 | 1.8 to 3.0 | 36 to 80 | 13 to 28 | 31 to 69 | 14 to 32 |
+| Fixed depth | 41 | 24 | 11 | 91 | 69 | 14 | 47 | 21 | 900 | 1.1 | 75 | 13 | 60 | 17 |
+| Adaptive | 18 to 30 | 33 to 56 | 5 to 9 | 111 to 200 | 32 to 52 | 19 to 31 | 22 to 37 | 27 to 45 | 333 to 561 | 1.8 to 3.0 | 36 to 80 | 13 to 28 | 31 to 69 | 14 to 32 |
 
 On an M5 Pro (macOS 26). On an RTX 2070 Max-Q laptop:
 
@@ -40,7 +40,7 @@ pair, adaptive defaults:
 
 | CPU (M5 Pro) | pairs/s | Metal FP32 | pairs/s | Metal FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CUDA FP32 | pairs/s | CUDA FP16 | pairs/s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 167 | 6.0 | 19 | 53 | 10 | 100 | 20 | 50 | 16 | 63 | 28 | 36 | 14 | 71 |
+| 167 | 6.0 | 12 | 83 | 5 | 200 | 20 | 50 | 16 | 63 | 28 | 36 | 14 | 71 |
 
 CUDA on the RTX 2070 Max-Q, the rest on the M5 Pro (WebGPU natively, through Dawn). In Chrome on the M5 Pro a pair
 of the demo's sample set takes 23 ms in FP32 and 19 ms in FP16.
@@ -109,12 +109,12 @@ On an M5 Pro (macOS 26), against the original under PyTorch (MPS) on the same GP
 
 | Size, layers | Metal FP32 | pairs/s | PyTorch FP32 | pairs/s | Metal FP16 | pairs/s | PyTorch FP16 | pairs/s | WebGPU FP32 | pairs/s | WebGPU FP16 | pairs/s | CPU | pairs/s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 512, 9 | 314 | 3.2 | 376 | 2.7 | 105 | 9.5 | 157 | 6.4 | 478 | 2.1 | 313 | 3.2 | 7200 | 0.14 |
-| 512, 5 | 180 | 5.6 | 215 | 4.7 | 62 | 16 | 92 | 11 | 271 | 3.7 | 178 | 5.6 | 4300 | 0.23 |
-| 384, 9 | 140 | 7.1 | 167 | 6.0 | 48 | 21 | 82 | 12 | 209 | 4.8 | 139 | 7.2 | 2500 | 0.40 |
-| 384, 5 | 82 | 12 | | | 29 | 34 | | | 121 | 8.3 | 81 | 12 | 1400 | 0.71 |
-| Describe, 512 | 31 | 32 images/s | 39 | 26 images/s | 13 | 77 images/s | 39 | 26 images/s | 46 | 22 images/s | 30 | 33 images/s | 410 | 2.4 images/s |
-| Describe, 384 | 19 | 53 images/s | 23 | 43 images/s | 8 | 125 images/s | 23 | 43 images/s | 28 | 36 images/s | 18 | 56 images/s | 270 | 3.7 images/s |
+| 512, 9 | 299 | 3.3 | 376 | 2.7 | 79 | 13 | 157 | 6.4 | 478 | 2.1 | 313 | 3.2 | 7200 | 0.14 |
+| 512, 5 | 169 | 5.9 | 215 | 4.7 | 47 | 21 | 92 | 11 | 271 | 3.7 | 178 | 5.6 | 4300 | 0.23 |
+| 384, 9 | 127 | 7.9 | 167 | 6.0 | 37 | 27 | 82 | 12 | 209 | 4.8 | 139 | 7.2 | 2500 | 0.40 |
+| 384, 5 | 73 | 14 | | | 23 | 43 | | | 121 | 8.3 | 81 | 12 | 1400 | 0.71 |
+| Describe, 512 | 29 | 34 images/s | 39 | 26 images/s | 10 | 100 images/s | 39 | 26 images/s | 46 | 22 images/s | 30 | 33 images/s | 410 | 2.4 images/s |
+| Describe, 384 | 17 | 59 images/s | 23 | 43 images/s | 6 | 167 images/s | 23 | 43 images/s | 28 | 36 images/s | 18 | 56 images/s | 270 | 3.7 images/s |
 
 On an RTX 2070 Max-Q laptop (CUDA 13.2, PyTorch 2.15):
 
@@ -130,7 +130,7 @@ WebGPU is native Dawn; in Chrome on the same M5 Pro a pair takes 500 ms in FP32 
 9 layers, about 140 and 95 ms at 384 px and 5 layers. WebGPU has no matrix instructions yet, which is most of its gap
 to Metal. The CPU backend runs on all cores of the M5 Pro.
 
-With early stop, a pair stopped after layer 2 costs about a quarter of a full one: 30 ms on Metal in FP16 and
-77 ms on WebGPU in FP16, against 102 and 308 ms.
+With early stop, a pair stopped after layer 2 costs about a quarter of a full one: 23 ms on Metal in FP16 and
+77 ms on WebGPU in FP16, against 79 and 308 ms.
 
 For comparison, FlexGlue's authors report 29 ms per pair on an RTX 4090.

@@ -2,36 +2,39 @@
 //
 // Every buffer uses shared storage, so the host reads results and writes inputs in place. Operations are
 // encoded into one command buffer, which is committed and waited for only when the host needs a value
-// (Tensor::read, the read-out). The shader source is compiled at run time.
+// (Tensor::read). The shader source is compiled at run time.
 //
 // Precision: FP32 by default. In FP16 mode the kernels are compiled with JMT_FP16: tensors and weights are
-// stored as half. The logits of the read-out are float in both modes.
+// stored as half. The logits of the read-out and assignment are float in both modes.
 //
-// Two sets of kernels for the matrix products, attention and layer norm. On macOS 26 and later the shader
-// source is compiled as Metal 4 with JMT_MPP and they run on Metal Performance Primitives (see
-// kernels.metal). If that does not compile (older system), or with JMT_METAL_MPP=0, the kernels written
-// with plain arithmetic are used.
-//
-// Not on the GPU yet: image preprocessing (512 x 512 x 3 values) and the read-out's selection of the 512
-// largest logits per query, which runs on host threads from logits computed on the GPU.
+// Two sets of kernels for the matrix products and attention. On macOS 26 and later the shader source is
+// compiled as Metal 4 with JMT_MPP and they run on Metal Performance Primitives (see kernels.metal). If
+// that does not compile (older system), or with JMT_METAL_MPP=0, the plain arithmetic kernels are used.
+// Vectorized LayerNorm, 3-pass histogram read-out and GPU preprocessing use only Metal 2.0 SIMD operations
+// and run on the GPU in both paths whenever threadExecutionWidth == 32.
 //
 // Environment: JMT_METAL_PROFILE=1 runs every dispatch in its own command buffer and prints GPU time per
-// operation when the backend is destroyed. JMT_METAL_LINEAR picks the matrix-product kernel (r1_t8, r2_t8,
-// r4_t8, r8_t4, r4_t16, r8_t8) and JMT_METAL_APPLY the attention value product (r4_t8, r2_t16), for tuning.
+// operation when the backend is destroyed. JMT_METAL_LINEAR picks the fallback matrix-product kernel and
+// JMT_METAL_APPLY the fallback attention value product.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/half.h"
@@ -74,12 +77,24 @@ struct View {
   id<MTLBuffer> buffer;
 };
 
+// Pipeline specialization key: (name, has_bias, has_res, act, has_scale).
+struct PipeKey {
+  std::string name;
+  int spec;  // -1 when no function constants are used, else packed (has_bias | (has_res<<1) | (has_scale<<2) | (act<<3))
+  bool operator==(const PipeKey& o) const { return spec == o.spec && name == o.name; }
+};
+struct PipeKeyHash {
+  size_t operator()(const PipeKey& k) const {
+    return std::hash<std::string>{}(k.name) ^ (static_cast<size_t>(k.spec + 2) * 0x9e3779b97f4a7c15ULL);
+  }
+};
+
 // Device, queue, compiled kernels, the open command buffer and the buffer pool. Shared by the backend
 // and every tensor it created, so a tensor can wait for the work that computes it before it is read.
 //
-// Buffers released while work is queued or running go to `pending_`: later dispatches may reuse them at
-// once, because the GPU runs dispatches in the order they were encoded, but the host may not write them.
-// They become `free_` when everything submitted has completed.
+// Buffers released while work is queued or running go to `pending_` tagged with the current epoch: later
+// dispatches on the GPU may reuse them at once (dispatches run in order), while host writes only reuse
+// buffers from `free_`. In wait(epoch), every pending buffer released at or before `epoch` moves to `free_`.
 class Context {
  public:
   Context(int index, bool fp16) : fp16_(fp16) {
@@ -95,11 +110,18 @@ class Context {
       const char* no_mpp = std::getenv("JMT_METAL_MPP");
       if (!(no_mpp && std::string(no_mpp) == "0")) mpp_ = compile(true);
       if (!mpp_ && !compile(false)) fail("shader compilation failed: " + error_);
+      // Check whether SIMD-group width is 32 (true on all Apple GPUs; enables vectorized LN, readout, matvec).
+      try {
+        simd32_ = pipeline("k_readout", -1).threadExecutionWidth == 32;
+      } catch (...) {
+        simd32_ = false;
+      }
     }
   }
 
-  // True when the kernels built on Metal Performance Primitives are in use.
   bool mpp() const { return mpp_; }
+  bool simd32() const { return simd32_; }
+  bool profiling() const { return profile_; }
 
   ~Context() {
     try {
@@ -115,114 +137,151 @@ class Context {
 
   long buffers_created() const { return buffers_created_; }
 
-  // Encodes `name` over n threads (1-D grid). Arguments bind to buffer indices 0, 1, ... in order:
-  // a View binds a buffer, an int or float is copied with setBytes.
+  static int make_spec(bool has_bias, bool has_res, int act, bool has_scale) {
+    return (has_bias ? 1 : 0) | (has_res ? 2 : 0) | (has_scale ? 4 : 0) | (act << 3);
+  }
+
+  // 1-D grid of n threads (no function constants).
   template <typename... Args>
-  void run(const std::string& name, long long n, const Args&... args) {
+  void run(const char* name, long long n, const Args&... args) {
+    run_spec(name, -1, n, args...);
+  }
+
+  template <typename... Args>
+  void run_spec(const char* name, int spec, long long n, const Args&... args) {
     if (n <= 0) return;
     if (n > UINT_MAX) fail("grid too large");
-    @autoreleasepool {
-      id<MTLComputePipelineState> pipeline = this->pipeline(name);
-      id<MTLComputeCommandEncoder> enc = encoder();
-      [enc setComputePipelineState:pipeline];
-      NSUInteger index = 0;
-      (bind(enc, index++, args), ...);
-      NSUInteger group = std::min<NSUInteger>(256, pipeline.maxTotalThreadsPerThreadgroup);
-      [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n), 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
-    }
-    if (profile_) {
-      key_ = tag_.empty() ? name : tag_ + "  " + name;
-      sync();
-    }
+    id<MTLComputePipelineState> p = pipeline(name, spec);
+    id<MTLComputeCommandEncoder> enc = encoder();
+    [enc setComputePipelineState:p];
+    NSUInteger index = 0;
+    (bind(enc, index++, args), ...);
+    NSUInteger group = std::min<NSUInteger>(256, p.maxTotalThreadsPerThreadgroup);
+    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n), 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    if (profile_) finish_profile(name);
   }
 
-  // As run, over `groups` threadgroups of exactly `group_size` threads each (kernels that reduce within
-  // a threadgroup).
+  // 2-D grid of (nx, ny) threads.
   template <typename... Args>
-  void run_groups(const std::string& name, long long groups, int group_size, const Args&... args) {
-    run_groups2(name, groups, 1, group_size, args...);
+  void run2d(const char* name, long long nx, long long ny, int gx, int gy, const Args&... args) {
+    if (nx <= 0 || ny <= 0) return;
+    if (nx > UINT_MAX || ny > UINT_MAX) fail("grid too large");
+    id<MTLComputePipelineState> p = pipeline(name, -1);
+    id<MTLComputeCommandEncoder> enc = encoder();
+    [enc setComputePipelineState:p];
+    NSUInteger index = 0;
+    (bind(enc, index++, args), ...);
+    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(nx), static_cast<NSUInteger>(ny), 1)
+        threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(gx), static_cast<NSUInteger>(gy), 1)];
+    if (profile_) finish_profile(name);
   }
 
-  // As run_groups, over a grid of groups_x by groups_y threadgroups.
+  // 3-D grid of (nx, ny, nz) threads.
   template <typename... Args>
-  void run_groups2(const std::string& name, long long groups, long long groups_y, int group_size, const Args&... args) {
+  void run3d(const char* name, long long nx, long long ny, long long nz, int gx, int gy, int gz, const Args&... args) {
+    if (nx <= 0 || ny <= 0 || nz <= 0) return;
+    if (nx > UINT_MAX || ny > UINT_MAX || nz > UINT_MAX) fail("grid too large");
+    id<MTLComputePipelineState> p = pipeline(name, -1);
+    id<MTLComputeCommandEncoder> enc = encoder();
+    [enc setComputePipelineState:p];
+    NSUInteger index = 0;
+    (bind(enc, index++, args), ...);
+    [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(nx), static_cast<NSUInteger>(ny), static_cast<NSUInteger>(nz))
+        threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(gx), static_cast<NSUInteger>(gy), static_cast<NSUInteger>(gz))];
+    if (profile_) finish_profile(name);
+  }
+
+  // 1-D grid of `groups` threadgroups of `group_size` threads.
+  template <typename... Args>
+  void run_groups(const char* name, long long groups, int group_size, const Args&... args) {
+    run_groups2_spec(name, -1, groups, 1, group_size, args...);
+  }
+
+  template <typename... Args>
+  void run_groups_spec(const char* name, int spec, long long groups, int group_size, const Args&... args) {
+    run_groups2_spec(name, spec, groups, 1, group_size, args...);
+  }
+
+  // 2-D grid of (groups_x, groups_y) threadgroups of `group_size` threads, with optional function-constant spec.
+  template <typename... Args>
+  void run_groups2_spec(const char* name, int spec, long long groups, long long groups_y, int group_size, const Args&... args) {
     if (groups <= 0 || groups_y <= 0) return;
     if (groups > UINT_MAX || groups_y > UINT_MAX) fail("grid too large");
-    @autoreleasepool {
-      id<MTLComputePipelineState> pipeline = this->pipeline(name);
-      if (static_cast<NSUInteger>(group_size) > pipeline.maxTotalThreadsPerThreadgroup) fail(name + ": threadgroup too large");
-      id<MTLComputeCommandEncoder> enc = encoder();
-      [enc setComputePipelineState:pipeline];
-      NSUInteger index = 0;
-      (bind(enc, index++, args), ...);
-      [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(groups), static_cast<NSUInteger>(groups_y), 1)
-          threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(group_size), 1, 1)];
-    }
-    if (profile_) {
-      key_ = tag_.empty() ? name : tag_ + "  " + name;
-      sync();
-    }
+    id<MTLComputePipelineState> p = pipeline(name, spec);
+    if (static_cast<NSUInteger>(group_size) > p.maxTotalThreadsPerThreadgroup) fail(std::string(name) + ": threadgroup too large");
+    id<MTLComputeCommandEncoder> enc = encoder();
+    [enc setComputePipelineState:p];
+    NSUInteger index = 0;
+    (bind(enc, index++, args), ...);
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(groups), static_cast<NSUInteger>(groups_y), 1)
+        threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(group_size), 1, 1)];
+    if (profile_) finish_profile(name);
   }
 
   // Commits the open command buffer without waiting for it, so the GPU works while the host goes on.
   void flush() {
     if (!command_) return;
-    [encoder_ endEncoding];
-    [command_ commit];
-    submitted_.push_back(command_);
-    command_ = nil;
-    encoder_ = nil;
-    ++epoch_;
+    @autoreleasepool {
+      [encoder_ endEncoding];
+      [command_ commit];
+      submitted_.push_back(command_);
+      command_ = nil;
+      encoder_ = nil;
+      ++epoch_;
+    }
   }
 
-  // Number of the open (or next) command buffer. A tensor remembers the one that computes it.
   long epoch() const { return epoch_; }
 
-  // Waits until the command buffers up to number `epoch` have completed: the tensors they computed can
-  // then be read on the host.
+  // Waits until the command buffers up to number `epoch` have completed, then retires them and moves
+  // any pending buffers released at or before `epoch` back into `free_`.
   void wait(long epoch) {
     if (epoch >= epoch_) flush();
     epoch = std::min(epoch, epoch_ - 1);
     if (epoch < base_) return;
-    id<MTLCommandBuffer> command = submitted_[static_cast<size_t>(epoch - base_)];
-    [command waitUntilCompleted];
-    for (long e = checked_; e <= epoch; ++e) {
-      id<MTLCommandBuffer> c = submitted_[static_cast<size_t>(e - base_)];
-      if (c.status == MTLCommandBufferStatusError) fail("command buffer failed: " + describe_error(c.error));
-    }
-    checked_ = std::max(checked_, epoch + 1);
-    if (profile_ && !key_.empty()) {
-      Stat& st = stats_[key_];
-      st.ms += (command.GPUEndTime - command.GPUStartTime) * 1e3;
-      ++st.calls;
-      key_.clear();
-    }
-    if (epoch == epoch_ - 1 && !command_) {  // nothing is running: every released buffer is idle
-      for (const auto& kv : pending_) idle_bytes_ += kv.first;
-      free_.insert(pending_.begin(), pending_.end());
-      pending_.clear();
+    @autoreleasepool {
+      id<MTLCommandBuffer> command = submitted_[static_cast<size_t>(epoch - base_)];
+      [command waitUntilCompleted];
+      for (long e = checked_; e <= epoch; ++e) {
+        id<MTLCommandBuffer> c = submitted_[static_cast<size_t>(e - base_)];
+        if (c.status == MTLCommandBufferStatusError) fail("command buffer failed: " + describe_error(c.error));
+      }
+      checked_ = std::max(checked_, epoch + 1);
+      if (profile_ && !key_.empty()) {
+        Stat& st = stats_[key_];
+        st.ms += (command.GPUEndTime - command.GPUStartTime) * 1e3;
+        ++st.calls;
+        key_.clear();
+      }
+      // Retire completed command buffers up to `epoch` so `submitted_` never grows unboundedly in batches.
+      const size_t retired = static_cast<size_t>(epoch - base_ + 1);
+      submitted_.erase(submitted_.begin(), submitted_.begin() + retired);
+      base_ = epoch + 1;
+      // Move every pending buffer released at or before `epoch` to `free_`, so host-written buffers can reuse them mid-batch.
+      for (auto it = pending_.begin(); it != pending_.end();) {
+        if (it->second.epoch <= epoch) {
+          idle_bytes_ += it->first;
+          free_.emplace(it->first, it->second.buf);
+          it = pending_.erase(it);
+        } else {
+          ++it;
+        }
+      }
       trim();
-      submitted_.clear();
-      base_ = checked_ = epoch_;
     }
   }
 
-  // Commits the open command buffer and waits for everything. Afterwards the host may read and write
-  // any buffer.
   void sync() {
     flush();
     wait(epoch_ - 1);
   }
 
-  // Pool of shared-storage buffers, reused by size. `host`: the caller writes the buffer from the host
-  // before the GPU uses it, so it must not be in use by the open command buffer. Otherwise a buffer that
-  // was released during the open command buffer can be reused at once: dispatches run in order.
   id<MTLBuffer> alloc(size_t bytes, bool host) {
     bytes = pool_size(bytes);
     if (!host) {
       auto it = pending_.find(bytes);
       if (it != pending_.end()) {
-        id<MTLBuffer> b = it->second;
+        id<MTLBuffer> b = it->second.buf;
         pending_.erase(it);
         return b;
       }
@@ -245,22 +304,25 @@ class Context {
     }
     return b;
   }
+
   void release(id<MTLBuffer> b, size_t bytes) {
     bytes = pool_size(bytes);
     if (command_ || !submitted_.empty()) {
-      pending_.emplace(bytes, b);
+      // Tag with the epoch of the open (or most recently submitted) command buffer that may still use it.
+      const long last_use = command_ ? epoch_ : (epoch_ - 1);
+      pending_.emplace(bytes, Pending{b, last_use});
     } else {
       free_.emplace(bytes, b);
       idle_bytes_ += bytes;
       trim();
     }
   }
-  // The pool's size for a request (see core/pool.h); a buffer may be a little larger than asked.
+
   size_t pool_size(size_t bytes) const {
     const size_t b = pool_bucket(std::max<size_t>(bytes, 16));
     return b <= device_.maxBufferLength ? b : std::max<size_t>(bytes, 16);
   }
-  // Lets the largest idle buffers go while more than kPoolIdleBytes are idle.
+
   void trim() {
     while (idle_bytes_ > kPoolIdleBytes && !free_.empty()) {
       auto last = std::prev(free_.end());
@@ -272,8 +334,20 @@ class Context {
   bool fp16() const { return fp16_; }
   size_t elem() const { return fp16_ ? sizeof(uint16_t) : sizeof(float); }
 
-  // Device copy of a weight tensor rearranged by `fill(dst)` into n values, made on first use and kept.
-  // Weights outlive the backend (see jmt_ctx). `kind` separates different arrangements of one tensor.
+  // Direct device copy of a weight tensor as stored (no intermediate host vector copy).
+  View param_direct(const Param& p, int kind) {
+    auto key = std::make_pair(p.data, kind);
+    auto it = params_.find(key);
+    if (it != params_.end()) return {it->second};
+    const size_t n = p.size();
+    id<MTLBuffer> b = [device_ newBufferWithLength:std::max<size_t>(n * elem(), 16) options:MTLResourceStorageModeShared];
+    if (!b) fail("out of memory for weights");
+    store(p.data, n, [b contents]);
+    params_[key] = b;
+    return {b};
+  }
+
+  // Device copy of a weight tensor rearranged by `fill(dst)` into n values.
   template <typename Fill>
   View param(const Param& p, int kind, size_t n, Fill fill) {
     auto key = std::make_pair(p.data, kind);
@@ -288,8 +362,6 @@ class Context {
     return {b};
   }
 
-  // Device copy of a table of floats, kept as float and keyed by its address: for tables that the caller
-  // keeps unchanged for its lifetime (the rotary angles).
   View table(const std::vector<float>& values) {
     auto key = std::make_pair(values.data(), static_cast<int>(values.size()));
     auto it = params_.find(key);
@@ -301,11 +373,16 @@ class Context {
     return {b};
   }
 
-  // Host floats -> the storage type.
+  // Host floats -> storage type (uses hardware fp16 conversion on Apple Silicon).
   void store(const float* src, size_t n, void* dst) const {
     if (fp16_) {
+#if defined(__aarch64__)
+      __fp16* d = static_cast<__fp16*>(dst);
+      for (size_t i = 0; i < n; ++i) d[i] = static_cast<__fp16>(src[i]);
+#else
       uint16_t* d = static_cast<uint16_t*>(dst);
       for (size_t i = 0; i < n; ++i) d[i] = float_to_half(src[i]);
+#endif
     } else if (n) {
       std::memcpy(dst, src, n * sizeof(float));
     }
@@ -316,9 +393,16 @@ class Context {
     double ms = 0;
     long calls = 0;
   };
+  struct Pending {
+    id<MTLBuffer> buf;
+    long epoch;
+  };
 
-  // Compiles the kernels, with or without the Metal Performance Primitives section. With it, also builds
-  // its pipelines, so that a system that cannot run them is found out here and not in the first match.
+  void finish_profile(const char* name) {
+    key_ = tag_.empty() ? std::string(name) : tag_ + "  " + name;
+    sync();
+  }
+
   bool compile(bool mpp) {
     MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
     NSMutableDictionary* macros = [NSMutableDictionary dictionary];
@@ -343,9 +427,9 @@ class Context {
     pipelines_.clear();
     if (!mpp) return true;
     try {
-      // One SIMD group must be 32 threads: the tiles of k_attn and k_layer_norm_sg are sized for that.
-      for (const char* name : {"k_mm", "k_attn", "k_layer_norm_sg", "k_readout", "k_preprocess"})
-        if (pipeline(name).threadExecutionWidth != 32) return false;
+      // Verify MPP pipelines compile and SIMD width is 32.
+      if (pipeline("k_mm", make_spec(true, false, kNone, false)).threadExecutionWidth != 32) return false;
+      if (pipeline("k_attn", -1).threadExecutionWidth != 32) return false;
     } catch (const std::exception& e) {
       error_ = e.what();
       return false;
@@ -390,31 +474,49 @@ class Context {
     return encoder_;
   }
 
-  id<MTLComputePipelineState> pipeline(const std::string& name) {
-    auto it = pipelines_.find(name);
+  id<MTLComputePipelineState> pipeline(const char* name, int spec) {
+    PipeKey key{name, spec};
+    auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
-    id<MTLFunction> fn = [library_ newFunctionWithName:@(name.c_str())];
-    if (!fn) fail("kernel " + name + " not found");
-    NSError* error = nil;
-    id<MTLComputePipelineState> p = [device_ newComputePipelineStateWithFunction:fn error:&error];
-    if (!p) fail("cannot create pipeline " + name + ": " + describe_error(error));
-    pipelines_[name] = p;
-    return p;
+    @autoreleasepool {
+      NSError* error = nil;
+      id<MTLFunction> fn = nil;
+      if (spec < 0) {
+        fn = [library_ newFunctionWithName:@(name)];
+      } else {
+        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+        bool has_bias = (spec & 1) != 0;
+        bool has_res = (spec & 2) != 0;
+        bool has_scale = (spec & 4) != 0;
+        int act = spec >> 3;
+        [cv setConstantValue:&has_bias type:MTLDataTypeBool atIndex:0];
+        [cv setConstantValue:&has_res type:MTLDataTypeBool atIndex:1];
+        [cv setConstantValue:&act type:MTLDataTypeInt atIndex:2];
+        [cv setConstantValue:&has_scale type:MTLDataTypeBool atIndex:3];
+        fn = [library_ newFunctionWithName:@(name) constantValues:cv error:&error];
+      }
+      if (!fn) fail("kernel " + std::string(name) + " not found: " + describe_error(error));
+      id<MTLComputePipelineState> p = [device_ newComputePipelineStateWithFunction:fn error:&error];
+      if (!p) fail("cannot create pipeline " + std::string(name) + ": " + describe_error(error));
+      pipelines_[std::move(key)] = p;
+      return p;
+    }
   }
 
   id<MTLDevice> device_;
   id<MTLCommandQueue> queue_;
   id<MTLLibrary> library_;
-  std::map<std::string, id<MTLComputePipelineState>> pipelines_;
+  std::unordered_map<PipeKey, id<MTLComputePipelineState>, PipeKeyHash> pipelines_;
   std::map<std::pair<const float*, int>, id<MTLBuffer>> params_;
-  bool fp16_ = false, mpp_ = false;
+  bool fp16_ = false, mpp_ = false, simd32_ = false;
   std::string error_;
   long buffers_created_ = 0;
   id<MTLCommandBuffer> command_ = nil;
   id<MTLComputeCommandEncoder> encoder_ = nil;
-  std::vector<id<MTLCommandBuffer>> submitted_;  // committed, numbers base_ .. epoch_ - 1
+  std::deque<id<MTLCommandBuffer>> submitted_;  // committed, numbers base_ .. epoch_ - 1
   long epoch_ = 0, base_ = 0, checked_ = 0;
-  std::multimap<size_t, id<MTLBuffer>> free_, pending_;
+  std::multimap<size_t, id<MTLBuffer>> free_;
+  std::multimap<size_t, Pending> pending_;
   size_t idle_bytes_ = 0;  // sum of the sizes in free_
   bool profile_ = false;
   std::string tag_, key_;
@@ -430,7 +532,7 @@ class Buffer {
   Buffer(const Buffer&) = delete;
   Buffer& operator=(const Buffer&) = delete;
   View view() const { return {b_}; }
-  void* host() const { return [b_ contents]; }  // reading results: after Context::sync
+  void* host() const { return [b_ contents]; }
 
  private:
   ContextPtr ctx_;
@@ -439,28 +541,68 @@ class Buffer {
 };
 
 // Elements are in the backend's storage type (float or half), or float when `f32` is set.
+// Supports strided channel slices (offset, stride) sharing the parent's Buffer with zero copy.
 struct MetalTensor : Tensor {
   ContextPtr ctx;
   bool half;
   long epoch;  // command buffer that computes it
-  Buffer buf;
+  int offset;  // starting channel offset in elements
+  int stride;  // elements per token row
+  std::shared_ptr<Buffer> buf;
+
   MetalTensor(const ContextPtr& ctx_, int h_, int w_, int c_, bool host = false, bool f32 = false)
-      : ctx(ctx_), half(ctx_->fp16() && !f32),
-        buf(ctx_, static_cast<size_t>(h_) * w_ * c_ * (half ? sizeof(uint16_t) : sizeof(float)), host) {
+      : ctx(ctx_), half(ctx_->fp16() && !f32), offset(0), stride(c_),
+        buf(std::make_shared<Buffer>(ctx_, static_cast<size_t>(h_) * w_ * c_ * (half ? sizeof(uint16_t) : sizeof(float)), host)) {
     h = h_, w = w_, c = c_;
     epoch = ctx_->epoch();
   }
+
+  // Zero-copy channel slice view sharing parent's underlying Buffer.
+  MetalTensor(const MetalTensor& parent, int first, int count)
+      : ctx(parent.ctx), half(parent.half), epoch(parent.epoch),
+        offset(parent.offset + first), stride(parent.stride), buf(parent.buf) {
+    h = parent.h, w = parent.w, c = count;
+  }
+
+  bool contiguous() const { return offset == 0 && stride == c; }
+
   void read(float* dst) const override {
     ctx->wait(epoch);
     const size_t count = size();
-    if (half) {
-      const uint16_t* src = static_cast<const uint16_t*>(buf.host());
-      for (size_t i = 0; i < count; ++i) dst[i] = half_to_float(src[i]);
-    } else if (count) {
-      std::memcpy(dst, buf.host(), count * sizeof(float));
+    if (!count) return;
+    if (contiguous()) {
+      if (half) {
+#if defined(__aarch64__)
+        const __fp16* src = static_cast<const __fp16*>(buf->host());
+        for (size_t i = 0; i < count; ++i) dst[i] = static_cast<float>(src[i]);
+#else
+        const uint16_t* src = static_cast<const uint16_t*>(buf->host());
+        for (size_t i = 0; i < count; ++i) dst[i] = half_to_float(src[i]);
+#endif
+      } else {
+        std::memcpy(dst, buf->host(), count * sizeof(float));
+      }
+      return;
+    }
+    const int rows = n();
+    for (int r = 0; r < rows; ++r) {
+      const size_t src_row = static_cast<size_t>(r) * stride + offset;
+      float* d = dst + static_cast<size_t>(r) * c;
+      if (half) {
+#if defined(__aarch64__)
+        const __fp16* src = static_cast<const __fp16*>(buf->host()) + src_row;
+        for (int j = 0; j < c; ++j) d[j] = static_cast<float>(src[j]);
+#else
+        const uint16_t* src = static_cast<const uint16_t*>(buf->host()) + src_row;
+        for (int j = 0; j < c; ++j) d[j] = half_to_float(src[j]);
+#endif
+      } else {
+        std::memcpy(d, static_cast<const float*>(buf->host()) + src_row, static_cast<size_t>(c) * sizeof(float));
+      }
     }
   }
-  View d() const { return buf.view(); }
+
+  View d() const { return buf->view(); }
 };
 using MetalPtr = std::shared_ptr<MetalTensor>;
 
@@ -470,6 +612,8 @@ int checked(long long n) {
   if (n < 0 || n > INT_MAX) fail("tensor too large");
   return static_cast<int>(n);
 }
+
+#define JMT_TAG(...) do { if (ctx_->profiling()) ctx_->tag(format(__VA_ARGS__)); } while (0)
 
 class MetalOps : public Ops {
  public:
@@ -485,7 +629,7 @@ class MetalOps : public Ops {
 
   TensorPtr upload(const float* data, int h, int w, int c) override {
     auto out = std::make_shared<MetalTensor>(ctx_, h, w, c, true);
-    ctx_->store(data, out->size(), out->buf.host());
+    ctx_->store(data, out->size(), out->buf->host());
     return out;
   }
 
@@ -499,11 +643,9 @@ class MetalOps : public Ops {
 
   TensorPtr preprocess_u8(const unsigned char* data, int height, int width, int stride, int channels, int out_h,
                           int out_w, const float mean[3], const float std[3]) override {
-    if (!ctx_->mpp()) return Ops::preprocess_u8(data, height, width, stride, channels, out_h, out_w, mean, std);
     const size_t bytes = static_cast<size_t>(height - 1) * stride + static_cast<size_t>(width) * channels;
-    Buffer image(ctx_, (bytes + 4095) / 4096 * 4096, true);  // rounded up so images of similar size reuse it
+    Buffer image(ctx_, (bytes + 4095) / 4096 * 4096, true);
     std::memcpy(image.host(), data, bytes);
-    // Source rows and columns of the resize, computed here so they match the host implementation exactly.
     Buffer taps(ctx_, static_cast<size_t>(out_h + out_w) * 3 * sizeof(float), true);
     float* t = static_cast<float*>(taps.host());
     for (int i = 0; i < out_h + out_w; ++i, t += 3) {
@@ -513,7 +655,7 @@ class MetalOps : public Ops {
       t[0] = static_cast<float>(i0), t[1] = static_cast<float>(i1);
     }
     auto out = std::make_shared<MetalTensor>(ctx_, out_h, out_w, 3);
-    ctx_->tag("preprocess");
+    JMT_TAG("preprocess");
     ctx_->run("k_preprocess", static_cast<long long>(out_h) * out_w, image.view(), taps.view(), stride, channels, out_h, out_w,
               Float3{{mean[0], mean[1], mean[2], 0}}, Float3{{std[0], std[1], std[2], 0}}, out->d());
     return out;
@@ -521,39 +663,55 @@ class MetalOps : public Ops {
 
   TensorPtr linear(const TensorPtr& xp, const Param& weight, const Param* bias) override {
     if (ctx_->mpp()) return linear_fused(xp, weight, bias, Act::None, nullptr);
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     const int out_c = weight.shape[0], in_c = weight.shape[1];
     if (weight.shape.size() != 2 || in_c != x.c) fail("linear: shape mismatch");
+    if (ctx_->simd32() && out_c <= 8) {
+      return matvec(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, Act::None, nullptr, 1.0f);
+    }
     const int cpad = padded(out_c, linear_tile_);
     View w = ctx_->param(weight, linear_tile_, static_cast<size_t>(in_c) * cpad, [&](float* dst) {
       for (int o = 0; o < out_c; ++o)
         for (int i = 0; i < in_c; ++i) dst[slot(o, i, in_c)] = weight.data[static_cast<size_t>(o) * in_c + i];
     });
-    ctx_->tag(format("linear %d -> %d, n %d", in_c, out_c, x.n()));
-    return product(linear_kernel_, linear_rows_, linear_tile_, x.d(), x.h, x.w, in_c, w, bias, out_c, 1.0f, false);
+    JMT_TAG("linear %d -> %d, n %d", in_c, out_c, x.n());
+    return product(linear_kernel_.c_str(), linear_rows_, linear_tile_, x.d(), x.h, x.w, in_c, w, bias, out_c, 1.0f, false);
   }
 
   TensorPtr linear_fused(const TensorPtr& xp, const Param& weight, const Param* bias, Act act,
                          const TensorPtr& residual) override {
     if (!ctx_->mpp()) return Ops::linear_fused(xp, weight, bias, act, residual);
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    TensorPtr rc = residual ? ensure_contiguous(residual) : nullptr;
+    const MetalTensor& x = dev(xc);
     const int out_c = weight.shape[0], in_c = weight.shape[1];
     if (weight.shape.size() != 2 || in_c != x.c) fail("linear: shape mismatch");
-    if (residual && (residual->n() != x.n() || residual->c != out_c)) fail("linear: residual shape mismatch");
-    ctx_->tag(format("linear %d -> %d, n %d", in_c, out_c, x.n()));
-    return mm(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, act, residual);
+    if (rc && (rc->n() != x.n() || rc->c != out_c)) fail("linear: residual shape mismatch");
+    JMT_TAG("linear %d -> %d, n %d", in_c, out_c, x.n());
+    if (ctx_->simd32() && out_c <= 8) {
+      return matvec(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, act, rc, 1.0f);
+    }
+    return mm(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, act, rc);
   }
 
   TensorPtr conv(const TensorPtr& xp, const Param& weight, const Param& bias, int k, int stride, int pad) override {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     const int out_c = weight.shape[0], in_c = weight.shape[1];
     if (weight.shape.size() != 4 || in_c != x.c || weight.shape[2] != k) fail("conv: shape mismatch");
     const int oh = (x.h + 2 * pad - k) / stride + 1, ow = (x.w + 2 * pad - k) / stride + 1, cols = k * k * in_c;
     auto patches = std::make_shared<MetalTensor>(ctx_, oh, ow, cols);
-    ctx_->tag(format("conv%d c%d -> %d, %dx%d", k, in_c, out_c, ow, oh));
-    ctx_->run("k_patches", static_cast<long long>(patches->size()), x.d(), x.h, x.w, x.c, k, stride, pad, oh, ow, patches->d());
+    JMT_TAG("conv%d c%d -> %d, %dx%d", k, in_c, out_c, ow, oh);
+    if (in_c % 4 == 0) {
+      const int c4 = in_c / 4;
+      const int gx = std::min(32, c4), gy = std::min(k * k, 256 / gx);
+      ctx_->run3d("k_patches_vec4", c4, k * k, static_cast<long long>(oh) * ow, gx, gy, 1,
+                  x.d(), x.h, x.w, c4, k, stride, pad, oh, ow, patches->d());
+    } else {
+      ctx_->run("k_patches", static_cast<long long>(patches->size()), x.d(), x.h, x.w, x.c, k, stride, pad, oh, ow, patches->d());
+    }
     if (ctx_->mpp()) {
-      // (out, in, k, k) -> (out, k * k * in), columns ordered as the patches: (ky, kx, channel).
       View w = ctx_->param(weight, kPatchOrder, static_cast<size_t>(out_c) * cols, [&](float* dst) {
         for (int o = 0; o < out_c; ++o)
           for (int ch = 0; ch < in_c; ++ch)
@@ -569,11 +727,12 @@ class MetalOps : public Ops {
           for (int t = 0; t < k * k; ++t)
             dst[slot(o, t * in_c + ch, cols)] = weight.data[(static_cast<size_t>(o) * in_c + ch) * k * k + t];
     });
-    return product(linear_kernel_, linear_rows_, linear_tile_, patches->d(), oh, ow, cols, w, &bias, out_c, 1.0f, false);
+    return product(linear_kernel_.c_str(), linear_rows_, linear_tile_, patches->d(), oh, ow, cols, w, &bias, out_c, 1.0f, false);
   }
 
   TensorPtr dwconv7(const TensorPtr& xp, const Param& weight, const Param& bias) override {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     const int c = x.c;
     if (c % 4 != 0) fail("dwconv7: channels must be a multiple of 4");
     View taps = ctx_->param(weight, 0, static_cast<size_t>(49) * c, [&](float* dst) {
@@ -581,84 +740,152 @@ class MetalOps : public Ops {
         for (int t = 0; t < 49; ++t) dst[static_cast<size_t>(t) * c + ch] = weight.data[static_cast<size_t>(ch) * 49 + t];
     });
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, c);
-    ctx_->tag(format("dwconv7 c%d %dx%d", c, x.w, x.h));
-    ctx_->run("k_dwconv7", static_cast<long long>(x.n()) * (c / 4), x.d(), taps, vec(bias), x.h, x.w, c, out->d());
+    JMT_TAG("dwconv7 c%d %dx%d", c, x.w, x.h);
+    const int c4 = c / 4;
+    const int gx = std::min(32, c4), gy = std::min(x.w, 256 / gx);
+    ctx_->run3d("k_dwconv7", c4, x.w, x.h, gx, gy, 1, x.d(), taps, vec(bias), x.h, x.w, c, out->d());
     return out;
   }
 
   TensorPtr layer_norm_act(const TensorPtr& xp, const Param& gain, const Param& bias, float eps, Act act) override {
     const MetalTensor& x = dev(xp);
     const int g = static_cast<int>(gain.size());
-    if (!ctx_->mpp() || g % 32 != 0 || g > 1024) return Ops::layer_norm_act(xp, gain, bias, eps, act);
     if (g <= 0 || x.c % g != 0) fail("layer_norm: shape mismatch");
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->tag(format("layer_norm c%d g%d n %d", x.c, g, x.n()));
-    ctx_->run_groups("k_layer_norm_sg", static_cast<long long>(x.n()) * (x.c / g), 32, x.d(), vec(gain), vec(bias), x.n(), x.c, g,
-                     eps, act_code(act), out->d());
+    const int spec = Context::make_spec(false, false, act_code(act), false);
+    JMT_TAG("layer_norm c%d g%d n %d", x.c, g, x.n());
+    if (ctx_->simd32() && (g & 3) == 0 && (x.offset & 3) == 0 && (x.stride & 3) == 0) {
+      const long long total_groups = static_cast<long long>(x.n()) * (x.c / g);
+      const char* vec_k = nullptr;
+      int gps = 1;
+      if (g == 64) vec_k = "k_ln_g64", gps = 4;
+      else if (g == 128) vec_k = "k_ln_g128", gps = 2;
+      else if (g == 256) vec_k = "k_ln_g256", gps = 1;
+      else if (g == 512) vec_k = "k_ln_g512", gps = 1;
+      else if (g == 1024) vec_k = "k_ln_g1024", gps = 1;
+      if (vec_k) {
+        const long long tgs = (total_groups + 4 * gps - 1) / (4 * gps);
+        ctx_->run_groups_spec(vec_k, spec, tgs, 128, x.d(), vec(gain), vec(bias), x.n(), x.c / 4, x.offset / 4,
+                              x.stride / 4, eps, out->d());
+        return out;
+      }
+      const long long tgs = (total_groups + 3) / 4;
+      ctx_->run_groups_spec("k_layer_norm_sg4", spec, tgs, 128, x.d(), vec(gain), vec(bias), x.n(), x.c / 4, g / 4,
+                            x.offset / 4, x.stride / 4, eps, out->d());
+      return out;
+    }
+    ctx_->run_spec("k_layer_norm", spec, static_cast<long long>(x.n()) * (x.c / g), x.d(), vec(gain), vec(bias),
+                   x.n(), x.c, g, x.offset, x.stride, eps, out->d());
     return out;
   }
 
   TensorPtr layer_norm(const TensorPtr& xp, const Param& gain, const Param& bias, float eps) override {
+    return layer_norm_act(xp, gain, bias, eps, Act::None);
+  }
+
+  TensorPtr layer_norm_rotary(const TensorPtr& xp, const Param& gain, const Param& bias, float eps,
+                              const std::vector<float>& cos, const std::vector<float>& sin, int heads) override {
     const MetalTensor& x = dev(xp);
     const int g = static_cast<int>(gain.size());
-    if (ctx_->mpp() && g % 32 == 0 && g <= 1024) return layer_norm_act(xp, gain, bias, eps, Act::None);
-    if (g <= 0 || x.c % g != 0) fail("layer_norm: shape mismatch");
-    auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->tag(format("layer_norm c%d g%d n %d", x.c, g, x.n()));
-    ctx_->run("k_layer_norm", static_cast<long long>(x.n()) * (x.c / g), x.d(), vec(gain), vec(bias), x.n(), x.c, g, eps, out->d());
-    return out;
+    const int pairs = heads > 0 ? x.c / heads / 2 : 0;
+    if (ctx_->simd32() && g == 64 && pairs == 32 && x.c == heads * 64 &&
+        static_cast<int>(cos.size()) == x.n() * pairs && (x.offset & 3) == 0 && (x.stride & 3) == 0) {
+      auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
+      const long long total_groups = static_cast<long long>(x.n()) * heads;
+      const long long tgs = (total_groups + 15) / 16;  // 4 SGs * 4 groups/SG
+      JMT_TAG("ln_rotary c%d n %d", x.c, x.n());
+      ctx_->run_groups("k_ln_rotary_g64", tgs, 128, x.d(), vec(gain), vec(bias), ctx_->table(cos), ctx_->table(sin),
+                       x.n(), heads, x.offset / 4, x.stride / 4, eps, out->d());
+      return out;
+    }
+    return Ops::layer_norm_rotary(xp, gain, bias, eps, cos, sin, heads);
+  }
+
+  TensorPtr concat_norm(const TensorPtr& ap, const TensorPtr& bp, const Param& gain, const Param& bias, float eps) override {
+    TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp);
+    const MetalTensor &a = dev(ac), &b = dev(bc);
+    const int g = static_cast<int>(gain.size());
+    if (ctx_->simd32() && a.n() == b.n() && g == b.c && (a.c & 3) == 0 && (b.c == 256 || b.c == 512)) {
+      auto out = std::make_shared<MetalTensor>(ctx_, a.h, a.w, a.c + b.c);
+      const long long tgs = (static_cast<long long>(a.n()) + 3) / 4;
+      JMT_TAG("concat_norm %d+%d n %d", a.c, b.c, a.n());
+      ctx_->run_groups(b.c == 512 ? "k_concat_norm_512" : "k_concat_norm_256", tgs, 128, a.d(), b.d(), vec(gain),
+                       vec(bias), a.n(), a.c / 4, eps, out->d());
+      return out;
+    }
+    return Ops::concat_norm(ap, bp, gain, bias, eps);
   }
 
   TensorPtr gelu(const TensorPtr& xp) override { return unary(xp, kGelu, "gelu"); }
   TensorPtr relu(const TensorPtr& xp) override { return unary(xp, kRelu, "relu"); }
 
   TensorPtr add(const TensorPtr& ap, const TensorPtr& bp) override {
-    const MetalTensor &a = dev(ap), &b = dev(bp);
+    TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp);
+    const MetalTensor &a = dev(ac), &b = dev(bc);
     if (a.size() != b.size()) fail("add: shape mismatch");
     auto out = std::make_shared<MetalTensor>(ctx_, a.h, a.w, a.c);
-    ctx_->tag("add");
-    ctx_->run("k_add", checked(a.size()), a.d(), b.d(), checked(a.size()), out->d());
+    JMT_TAG("add");
+    const size_t sz = a.size();
+    if ((sz & 3) == 0) {
+      ctx_->run("k_add_vec4", checked(sz / 4), a.d(), b.d(), checked(sz / 4), out->d());
+    } else {
+      ctx_->run("k_add", checked(sz), a.d(), b.d(), checked(sz), out->d());
+    }
     return out;
   }
 
   TensorPtr concat(const TensorPtr& ap, const TensorPtr& bp) override {
-    const MetalTensor &a = dev(ap), &b = dev(bp);
+    TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp);
+    const MetalTensor &a = dev(ac), &b = dev(bc);
     if (a.n() != b.n()) fail("concat: shape mismatch");
     auto out = std::make_shared<MetalTensor>(ctx_, a.h, a.w, a.c + b.c);
-    ctx_->tag("concat");
+    JMT_TAG("concat");
+    if ((a.c & 3) == 0 && (b.c & 3) == 0) {
+      const int oc4 = (a.c + b.c) / 4;
+      const int gx = std::min(64, oc4), gy = std::min(a.n(), 256 / gx);
+      ctx_->run2d("k_concat_vec4", oc4, a.n(), gx, gy, a.d(), b.d(), a.n(), a.c / 4, b.c / 4, out->d());
+      return out;
+    }
     ctx_->run("k_copy_channels", static_cast<long long>(a.n()) * a.c, a.d(), a.n(), a.c, 0, a.c, 0, out->c, out->d());
     ctx_->run("k_copy_channels", static_cast<long long>(b.n()) * b.c, b.d(), b.n(), b.c, 0, b.c, a.c, out->c, out->d());
     return out;
   }
 
+  // Zero-copy strided channel view!
   TensorPtr slice(const TensorPtr& xp, int first, int count) override {
     const MetalTensor& x = dev(xp);
-    auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, count);
-    ctx_->tag("slice");
-    ctx_->run("k_copy_channels", static_cast<long long>(x.n()) * count, x.d(), x.n(), x.c, first, count, 0, count, out->d());
-    return out;
+    if (first < 0 || count < 0 || first + count > x.c) fail("slice: range out of bounds");
+    return std::make_shared<MetalTensor>(x, first, count);
   }
 
   TensorPtr pixel_unshuffle2(const TensorPtr& xp) override {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     auto out = std::make_shared<MetalTensor>(ctx_, x.h / 2, x.w / 2, x.c * 4);
-    ctx_->tag("pixel_unshuffle2");
+    JMT_TAG("pixel_unshuffle2");
     ctx_->run("k_pixel_unshuffle2", checked(out->size()), x.d(), x.h, x.w, x.c, out->d());
     return out;
   }
 
   TensorPtr resize(const TensorPtr& xp, int out_h, int out_w) override {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     auto out = std::make_shared<MetalTensor>(ctx_, out_h, out_w, x.c);
-    ctx_->tag("resize");
+    JMT_TAG("resize");
     ctx_->run("k_resize", checked(out->size()), x.d(), x.h, x.w, x.c, out_h, out_w, out->d());
     return out;
   }
 
   TensorPtr l2_normalize(const TensorPtr& xp) override {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->tag("l2_normalize");
+    JMT_TAG("l2_normalize");
+    if (ctx_->simd32() && x.c == 64) {
+      const long long tgs = (static_cast<long long>(x.n()) + 15) / 16;
+      ctx_->run_groups("k_l2_norm_64", tgs, 128, x.d(), x.n(), out->d());
+      return out;
+    }
     ctx_->run("k_l2_normalize", x.n(), x.d(), x.n(), x.c, out->d());
     return out;
   }
@@ -668,25 +895,30 @@ class MetalOps : public Ops {
     const int pairs = x.c / heads / 2;
     if (static_cast<int>(cos.size()) != x.n() * pairs) fail("rotary: shape mismatch");
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->tag("rotary");
-    ctx_->run("k_rotary", static_cast<long long>(x.n()) * heads * pairs, x.d(), ctx_->table(cos), ctx_->table(sin), x.n(), heads, pairs,
-              out->d());
+    JMT_TAG("rotary");
+    const int gx = std::min(32, pairs), gy = std::min(heads, 256 / gx);
+    ctx_->run3d("k_rotary", pairs, heads, x.n(), gx, gy, 1, x.d(), ctx_->table(cos), ctx_->table(sin),
+                x.n(), heads, pairs, x.offset, x.stride, out->d());
     return out;
   }
 
   TensorPtr rotary_keypoints(const TensorPtr& xp, const TensorPtr& cosp, const TensorPtr& sinp, int heads) override {
-    const MetalTensor &x = dev(xp), &c = dev(cosp), &sn = dev(sinp);
+    TensorPtr cc = ensure_contiguous(cosp), sc = ensure_contiguous(sinp);
+    const MetalTensor &x = dev(xp), &c = dev(cc), &sn = dev(sc);
     const int pairs = x.c / heads / 2;
     if (c.n() != x.n() || c.c != pairs || sn.n() != x.n() || sn.c != pairs || c.half != x.half || sn.half != x.half)
       fail("rotary_keypoints: shape mismatch");
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->tag("rotary");
-    ctx_->run("k_rotary_t", static_cast<long long>(x.n()) * heads * pairs, x.d(), c.d(), sn.d(), x.n(), heads, pairs, out->d());
+    JMT_TAG("rotary");
+    const int gx = std::min(32, pairs), gy = std::min(heads, 256 / gx);
+    ctx_->run3d("k_rotary_t", pairs, heads, x.n(), gx, gy, 1, x.d(), c.d(), sn.d(),
+                x.n(), heads, pairs, x.offset, x.stride, out->d());
     return out;
   }
 
   TensorPtr gather_rows(const TensorPtr& xp, const std::vector<int>& rows) override {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     const int count = static_cast<int>(rows.size());
     for (int r : rows)
       if (r < 0 || r >= x.n()) fail("gather_rows: index out of range");
@@ -694,28 +926,39 @@ class MetalOps : public Ops {
     if (count == 0) return out;
     Buffer idx(ctx_, rows.size() * sizeof(int), true);
     std::memcpy(idx.host(), rows.data(), rows.size() * sizeof(int));
-    ctx_->tag("gather");
+    JMT_TAG("gather");
+    if ((x.c & 3) == 0) {
+      const int c4 = x.c / 4;
+      const int gx = std::min(64, c4), gy = std::min(count, 256 / gx);
+      ctx_->run2d("k_gather_rows_vec4", c4, count, gx, gy, x.d(), idx.view(), c4, count, out->d());
+      return out;
+    }
     ctx_->run("k_gather_rows", static_cast<long long>(count) * x.c, x.d(), idx.view(), x.c, count, out->d());
     return out;
   }
 
-  // The similarity is the read-out's product (float in both precisions); the rest is four small passes.
+  // LightGlue match assignment: MPP similarity matrix + 4 tiled/SIMD passes with precomputed log_sigmoid.
   void assignment(const TensorPtr& ap, const TensorPtr& bp, const TensorPtr& zap, const TensorPtr& zbp,
                   std::vector<int>* best0, std::vector<float>* max0, std::vector<int>* best1,
                   std::vector<float>* max1) override {
-    const MetalTensor &a = dev(ap), &b = dev(bp), &za = dev(zap), &zb = dev(zbp);
+    TensorPtr ac = ensure_contiguous(ap), bc = ensure_contiguous(bp);
+    TensorPtr zac = ensure_contiguous(zap), zbc = ensure_contiguous(zbp);
+    const MetalTensor &a = dev(ac), &b = dev(bc), &za = dev(zac), &zb = dev(zbc);
     const int M = a.n(), N = b.n();
     if (a.c != b.c || za.n() != M || zb.n() != N || za.c != 1 || zb.c != 1) fail("assignment: shape mismatch");
     best0->assign(M, -1), max0->assign(M, -INFINITY), best1->assign(N, -1), max1->assign(N, -INFINITY);
     if (M == 0 || N == 0) return;
-    TensorPtr s = readout_logits(ap, bp, 1.0f / std::sqrt(static_cast<float>(a.c)));
+    TensorPtr s = readout_logits(ac, bc, 1.0f / std::sqrt(static_cast<float>(a.c)));
     auto f32 = [&](int n) { return std::make_shared<MetalTensor>(ctx_, 1, n, 1, false, true); };
-    auto row_lse = f32(M), col_lse = f32(N), arg0 = f32(M), val0 = f32(M), arg1 = f32(N), val1 = f32(N);
-    ctx_->tag(format("assignment M %d N %d", M, N));
-    ctx_->run_groups("k_lse_rows", M, 32, dev(s).d(), N, row_lse->d());
-    ctx_->run("k_lse_cols", N, dev(s).d(), M, N, col_lse->d());
-    ctx_->run_groups("k_best_rows", M, 32, dev(s).d(), N, row_lse->d(), col_lse->d(), za.d(), zb.d(), arg0->d(), val0->d());
-    ctx_->run("k_best_cols", N, dev(s).d(), M, N, row_lse->d(), col_lse->d(), za.d(), zb.d(), arg1->d(), val1->d());
+    auto row_lse = f32(M), col_lse = f32(N), ls0 = f32(M), ls1 = f32(N);
+    auto arg0 = f32(M), val0 = f32(M), arg1 = f32(N), val1 = f32(N);
+    JMT_TAG("assignment M %d N %d", M, N);
+    ctx_->run_groups("k_lse_rows", (M + 3) / 4, 128, dev(s).d(), za.d(), M, N, row_lse->d(), ls0->d());
+    ctx_->run_groups("k_lse_cols", (N + 31) / 32, 256, dev(s).d(), zb.d(), M, N, col_lse->d(), ls1->d());
+    ctx_->run_groups("k_best_rows", (M + 3) / 4, 128, dev(s).d(), M, N, row_lse->d(), col_lse->d(), ls0->d(), ls1->d(),
+                     arg0->d(), val0->d());
+    ctx_->run_groups("k_best_cols", (N + 31) / 32, 256, dev(s).d(), M, N, row_lse->d(), col_lse->d(), ls0->d(), ls1->d(),
+                     arg1->d(), val1->d());
     std::vector<float> idx0(M), idx1(N);
     arg0->read(idx0.data()), val0->read(max0->data()), arg1->read(idx1.data()), val1->read(max1->data());
     for (int i = 0; i < M; ++i) (*best0)[i] = static_cast<int>(idx0[i]);
@@ -724,45 +967,49 @@ class MetalOps : public Ops {
 
   TensorPtr attention(const TensorPtr& qp, const TensorPtr& kp, const TensorPtr& vp, int heads) override {
     const MetalTensor &q = dev(qp), &k = dev(kp), &v = dev(vp);
-    // 64 channels per head (LightGlue, FlexGlue) or one head of 96 (LighterGlue).
     const int D = heads > 0 ? q.c / heads : 0;
     if ((D != 64 && D != 96) || q.c != heads * D || k.c != q.c || v.c != q.c || k.n() != v.n())
       fail("attention: needs 64 or 96 channels per head");
-    const std::string d = D == 64 ? "" : "_d96";
     auto out = std::make_shared<MetalTensor>(ctx_, q.h, q.w, q.c);
-    const int P = q.n(), S = k.n(), spad = (S + 7) / 8 * 8;
+    const int P = q.n(), S = k.n();
     if (ctx_->mpp()) {
-      ctx_->tag(format("attention P %d S %d", P, S));
-      ctx_->run_groups(("k_attn" + d).c_str(), static_cast<long long>(heads) * ((P + 31) / 32), 32, q.d(), k.d(), v.d(), P, S, heads, out->d());
+      JMT_TAG("attention P %d S %d", P, S);
+      ctx_->run_groups(D == 64 ? "k_attn" : "k_attn_d96", static_cast<long long>(heads) * ((P + 15) / 16), 32,
+                       q.d(), k.d(), v.d(), P, S, heads, q.offset, q.stride, k.offset, k.stride, v.offset, v.stride,
+                       out->d());
       return out;
     }
+    TensorPtr qc = ensure_contiguous(qp), kc = ensure_contiguous(kp), vc = ensure_contiguous(vp);
+    const MetalTensor &qm = dev(qc), &km = dev(kc), &vm = dev(vc);
+    const int spad = (S + 7) / 8 * 8;
     if (spad / 8 > 1024) fail("attention: more than 8192 tokens per image (input size above 720 px)");
-    // Queries are processed in chunks, so the weights buffer (heads x chunk x S) is written and read while
-    // it is still in the GPU's cache.
     int chunk = attention_chunk_ > 0 ? attention_chunk_ : P;
     chunk = std::min(P, (chunk + 3) / 4 * 4);
     Buffer weights(ctx_, static_cast<size_t>(heads) * chunk * S * ctx_->elem());
     Buffer inv(ctx_, static_cast<size_t>(heads) * chunk * sizeof(float));
     Buffer keys(ctx_, static_cast<size_t>(heads) * D * spad * ctx_->elem());
-    ctx_->tag(format("attention P %d S %d", P, S));
-    ctx_->run(("k_attn_keys" + d).c_str(), static_cast<long long>(heads) * D * spad, k.d(), S, heads, spad, keys.view());
+    const std::string d = D == 64 ? "" : "_d96";
+    JMT_TAG("attention P %d S %d", P, S);
+    ctx_->run(("k_attn_keys" + d).c_str(), static_cast<long long>(heads) * D * spad, km.d(), S, heads, spad, keys.view());
     for (int p0 = 0; p0 < P; p0 += chunk) {
       const int pc = std::min(chunk, P - p0);
-      ctx_->run_groups(("k_attn_weights" + d).c_str(), static_cast<long long>(heads) * ((pc + 3) / 4), spad / 8, q.d(), keys.view(), pc, S,
-                       heads, spad, weights.view(), inv.view(), p0);
-      ctx_->run(format("k_attn_apply_r%d_t%d%s", apply_rows_, apply_tile_, d.c_str()),
+      ctx_->run_groups(("k_attn_weights" + d).c_str(), static_cast<long long>(heads) * ((pc + 3) / 4), spad / 8, qm.d(),
+                       keys.view(), pc, S, heads, spad, weights.view(), inv.view(), p0);
+      std::string apply_name = format("k_attn_apply_r%d_t%d%s", apply_rows_, apply_tile_, d.c_str());
+      ctx_->run(apply_name.c_str(),
                 static_cast<long long>(heads) * ((pc + apply_rows_ - 1) / apply_rows_) * (D / apply_tile_), weights.view(),
-                v.d(), pc, S, heads, inv.view(), out->d(), p0);
+                vm.d(), pc, S, heads, inv.view(), out->d(), p0);
     }
     return out;
   }
 
   TensorPtr sample(const TensorPtr& xp, const float* pts, int n) override {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     Buffer p(ctx_, static_cast<size_t>(n) * 2 * sizeof(float), true);
     std::memcpy(p.host(), pts, static_cast<size_t>(n) * 2 * sizeof(float));
     auto out = std::make_shared<MetalTensor>(ctx_, 1, n, x.c);
-    ctx_->tag("sample");
+    JMT_TAG("sample");
     ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), p.view(), x.h, x.w, x.c, n, out->d());
     return out;
   }
@@ -790,23 +1037,26 @@ class MetalOps : public Ops {
     for (auto& th : pool) th.join();
   }
 
-  bool has_device_readout() const override { return ctx_->mpp(); }
+  bool has_device_readout() const override { return ctx_->simd32(); }
 
   void readout_device(const TensorPtr& queryp, const TensorPtr& searchp, float temperature, TensorPtr* coarse,
                       TensorPtr* mass) override {
     const int N = queryp->n(), h = searchp->h, w = searchp->w;
     TensorPtr logits = readout_logits(queryp, searchp, temperature);
-    auto c = std::make_shared<MetalTensor>(ctx_, 1, N, 2, false, true), m = std::make_shared<MetalTensor>(ctx_, 1, N, 1, false, true);
-    ctx_->run_groups("k_readout", N, 32, dev(logits).d(), h, w, c->d(), m->d());
+    auto c = std::make_shared<MetalTensor>(ctx_, 1, N, 2, false, true);
+    auto m = std::make_shared<MetalTensor>(ctx_, 1, N, 1, false, true);
+    JMT_TAG("readout N %d P %d", N, h * w);
+    ctx_->run_groups("k_readout", (N + 3) / 4, 128, dev(logits).d(), N, h, w, c->d(), m->d());
     *coarse = c, *mass = m;
   }
 
   TensorPtr sample_at(const TensorPtr& xp, const TensorPtr& ptsp) override {
-    const MetalTensor &x = dev(xp), &pts = dev(ptsp);
+    TensorPtr xc = ensure_contiguous(xp), pc = ensure_contiguous(ptsp);
+    const MetalTensor &x = dev(xc), &pts = dev(pc);
     if (pts.half || pts.c != 2) fail("sample_at: points must be a float tensor of pairs");
     const int n = pts.n();
     auto out = std::make_shared<MetalTensor>(ctx_, 1, n, x.c);
-    ctx_->tag("sample");
+    JMT_TAG("sample");
     ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), pts.d(), x.h, x.w, x.c, n, out->d());
     return out;
   }
@@ -817,47 +1067,67 @@ class MetalOps : public Ops {
 
  private:
   static int padded(int out_c, int tile) { return (out_c + tile - 1) / tile * tile; }
-  // Position of weight (output o, input i) in the layout of k_linear.
   size_t slot(int o, int i, int in_c) const {
     return (static_cast<size_t>(o / linear_tile_) * in_c + i) * linear_tile_ + o % linear_tile_;
   }
 
-  enum : int { kAsStored = -2, kPatchOrder = -3 };  // arrangements of a weight tensor on the device
+  enum : int { kAsStored = -2, kPatchOrder = -3 };
 
-  // A weight matrix as it is stored, (out, in), in the storage type.
-  View stored(const Param& p) {
-    return ctx_->param(p, kAsStored, p.size(), [&](float* dst) { std::memcpy(dst, p.data, p.size() * sizeof(float)); });
-  }
-
-  // out (h * w, out_c) = act(x (h * w, in_c) W^T + bias) + residual, with W (out_c, in_c).
-  TensorPtr mm(View x, int h, int w, int in_c, View weights, const Param* bias, int out_c, Act act, const TensorPtr& residual) {
-    auto out = std::make_shared<MetalTensor>(ctx_, h, w, out_c);
-    const int n = h * w, flags = (bias ? 1 : 0) | (residual ? 2 : 0);
-    ctx_->run_groups2("k_mm", (out_c + 63) / 64, (n + 63) / 64, 128, x, weights, bias ? vec(*bias) : weights,
-                      residual ? dev(residual).d() : weights, n, in_c, out_c, flags, act_code(act), 1.0f, out->d());
+  TensorPtr ensure_contiguous(const TensorPtr& xp) {
+    const MetalTensor& x = dev(xp);
+    if (x.contiguous()) return xp;
+    auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c, false, !x.half);
+    ctx_->run("k_copy_channels", static_cast<long long>(x.n()) * x.c, x.d(), x.n(), x.stride, x.offset, x.c, 0, x.c, out->d());
     return out;
   }
 
-  // Logits of the read-out, float (N, P) = temperature * query * search^T, with the search tokens as the
-  // weights of a product. Always the plain kernel: its output is float in both precisions.
+  View stored(const Param& p) { return ctx_->param_direct(p, kAsStored); }
+  View vec(const Param& p) { return ctx_->param_direct(p, -1); }
+
+  TensorPtr matvec(View x, int h, int w, int in_c, View weights, const Param* bias, int out_c, Act act,
+                   const TensorPtr& residual, float scale) {
+    auto out = std::make_shared<MetalTensor>(ctx_, h, w, out_c);
+    const int n = h * w;
+    const int spec = Context::make_spec(bias != nullptr, residual != nullptr, act_code(act), scale != 1.0f);
+    ctx_->run_groups_spec("k_matvec", spec, (static_cast<long long>(n) * out_c + 3) / 4, 128,
+                          x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
+                          n, in_c, out_c, scale, out->d());
+    return out;
+  }
+
+  // out (h * w, out_c) = act(x (h * w, in_c) W^T + bias) + residual, with W (out_c, in_c). Tile 32 x 64, 2 SGs.
+  TensorPtr mm(View x, int h, int w, int in_c, View weights, const Param* bias, int out_c, Act act, const TensorPtr& residual) {
+    auto out = std::make_shared<MetalTensor>(ctx_, h, w, out_c);
+    const int n = h * w;
+    const int spec = Context::make_spec(bias != nullptr, residual != nullptr, act_code(act), false);
+    ctx_->run_groups2_spec("k_mm", spec, (out_c + 63) / 64, (n + 31) / 32, 64,
+                           x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
+                           n, in_c, out_c, 1.0f, out->d());
+    return out;
+  }
+
+  // Logits of read-out / assignment: float (N, P) = temperature * query * search^T.
+  // Uses MPP k_mm_f32 directly on (query, search) with zero transpose when MPP is available.
   TensorPtr readout_logits(const TensorPtr& queryp, const TensorPtr& searchp, float temperature) {
-    const MetalTensor &query = dev(queryp), &search = dev(searchp);
+    TensorPtr qc = ensure_contiguous(queryp), sc = ensure_contiguous(searchp);
+    const MetalTensor &query = dev(qc), &search = dev(sc);
     const int N = query.n(), P = search.n(), d = query.c;
-    const int rpad = padded(P, 8);  // the read-out product always runs 4 tokens x 8 cells per thread
+    JMT_TAG("readout N %d P %d", N, P);
+    if (ctx_->mpp()) {
+      auto out = std::make_shared<MetalTensor>(ctx_, 1, N, P, false, true);
+      const int spec = Context::make_spec(false, false, kNone, temperature != 1.0f);
+      ctx_->run_groups2_spec(ctx_->fp16() ? "k_mm_f32" : "k_mm", spec, (P + 63) / 64, (N + 31) / 32, 64,
+                             query.d(), search.d(), search.d(), search.d(), N, d, P, temperature, out->d());
+      return out;
+    }
+    const int rpad = padded(P, 8);
     Buffer weights(ctx_, static_cast<size_t>(d) * rpad * ctx_->elem());
-    ctx_->tag(format("readout N %d P %d", N, P));
     ctx_->run("k_as_weights", static_cast<long long>(d) * rpad, search.d(), P, d, rpad, 8, weights.view());
-    return product(ctx_->fp16() ? "k_linear_f32" : "k_linear_r4_t8", 4, 8, query.d(), 1, N, d, weights.view(), nullptr, P, temperature,
-                   true);
+    return product(ctx_->fp16() ? "k_linear_f32" : "k_linear_r4_t8", 4, 8, query.d(), 1, N, d, weights.view(), nullptr, P,
+                   temperature, true);
   }
 
-  // A vector parameter (bias, gain) in the storage type.
-  View vec(const Param& p) {
-    return ctx_->param(p, -1, p.size(), [&](float* dst) { std::memcpy(dst, p.data, p.size() * sizeof(float)); });
-  }
-
-  // out (h * w, out_c) = scale * x (h * w, in_c) * W + bias, W in the layout of k_linear.
-  TensorPtr product(const std::string& kernel, int R, int T, View x, int h, int w, int in_c, View weights,
+  TensorPtr product(const char* kernel, int R, int T, View x, int h, int w, int in_c, View weights,
                     const Param* bias, int out_c, float scale, bool f32) {
     if (in_c % 4 != 0) fail("product: the number of input channels must be a multiple of 4");
     auto out = std::make_shared<MetalTensor>(ctx_, h, w, out_c, false, f32);
@@ -868,10 +1138,16 @@ class MetalOps : public Ops {
   }
 
   TensorPtr unary(const TensorPtr& xp, int op, const char* name) {
-    const MetalTensor& x = dev(xp);
+    TensorPtr xc = ensure_contiguous(xp);
+    const MetalTensor& x = dev(xc);
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->tag(name);
-    ctx_->run("k_unary", checked(x.size()), x.d(), checked(x.size()), op, out->d());
+    JMT_TAG("%s", name);
+    const size_t sz = x.size();
+    if ((sz & 3) == 0) {
+      ctx_->run("k_unary_vec4", checked(sz / 4), x.d(), checked(sz / 4), op, out->d());
+    } else {
+      ctx_->run("k_unary", checked(sz), x.d(), checked(sz), op, out->d());
+    }
     return out;
   }
 
