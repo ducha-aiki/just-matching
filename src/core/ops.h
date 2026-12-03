@@ -104,6 +104,15 @@ class Ops {
   virtual TensorPtr layer_norm_act(const TensorPtr& x, const Param& gain, const Param& bias, float eps, Act act) {
     return activate(layer_norm(x, gain, bias, eps), act);
   }
+  // rotary(layer_norm(x, gain, bias, eps), cos, sin, heads).
+  virtual TensorPtr layer_norm_rotary(const TensorPtr& x, const Param& gain, const Param& bias, float eps,
+                                      const std::vector<float>& cos, const std::vector<float>& sin, int heads) {
+    return rotary(layer_norm(x, gain, bias, eps), cos, sin, heads);
+  }
+  // concat(a, layer_norm(b, gain, bias, eps)).
+  virtual TensorPtr concat_norm(const TensorPtr& a, const TensorPtr& b, const Param& gain, const Param& bias, float eps) {
+    return concat(a, layer_norm(b, gain, bias, eps));
+  }
   // preprocess from 8-bit pixels: `channels` bytes per pixel (1: grey, 3 or 4: R, G, B first), rows of
   // `stride` bytes. Same result as preprocess on the pixels divided by 255.
   virtual TensorPtr preprocess_u8(const unsigned char* data, int height, int width, int stride, int channels,

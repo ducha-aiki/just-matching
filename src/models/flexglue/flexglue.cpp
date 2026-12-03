@@ -128,7 +128,7 @@ const FlexGlue::Rotary& FlexGlue::rotary_encoding(int h, int w) const {
 
 // x + Linear(GELU(LayerNorm(Linear([x, LayerNorm(message)])))).
 TensorPtr FlexGlue::ffn(Ops& ops, const std::string& block, const TensorPtr& x, const TensorPtr& message) const {
-  TensorPtr y = ops.concat(x, norm(ops, block + ".message_norm", message));
+  TensorPtr y = ops.concat_norm(x, message, w_.get(block + ".message_norm.weight"), w_.get(block + ".message_norm.bias"), 1e-5f);
   y = norm(ops, block + ".ffn.1", lin(ops, block + ".ffn.0", y), 1e-5f, Act::Gelu);
   return lin(ops, block + ".ffn.3", y, Act::None, x);
 }
@@ -137,8 +137,8 @@ TensorPtr FlexGlue::self_block(Ops& ops, const std::string& p, const TensorPtr& 
                                const std::vector<float>& sin) const {
   TensorPtr qkv = lin(ops, p + ".Wqkv", x);  // [q | k | v], each (heads, dim / heads)
   const int d = x->c;
-  TensorPtr q = ops.rotary(norm(ops, p + ".q_norm", ops.slice(qkv, 0, d)), cos, sin, heads_);
-  TensorPtr k = ops.rotary(norm(ops, p + ".k_norm", ops.slice(qkv, d, d)), cos, sin, heads_);
+  TensorPtr q = ops.layer_norm_rotary(ops.slice(qkv, 0, d), w_.get(p + ".q_norm.weight"), w_.get(p + ".q_norm.bias"), 1e-5f, cos, sin, heads_);
+  TensorPtr k = ops.layer_norm_rotary(ops.slice(qkv, d, d), w_.get(p + ".k_norm.weight"), w_.get(p + ".k_norm.bias"), 1e-5f, cos, sin, heads_);
   TensorPtr message = lin(ops, p + ".out_proj", ops.attention(q, k, ops.slice(qkv, 2 * d, d), heads_));
   return ffn(ops, p, x, message);
 }

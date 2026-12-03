@@ -74,8 +74,6 @@ class LightGlue {
   TensorPtr ffn(Ops& ops, const std::string& block, const TensorPtr& x, const TensorPtr& message) const;
   TensorPtr self_block(Ops& ops, const std::string& p, const TensorPtr& x, const TensorPtr& cos,
                        const TensorPtr& sin) const;
-  // Reads back sigmoid(linear(name, x)): one value per token.
-  std::vector<float> probabilities(Ops& ops, const std::string& name, const TensorPtr& x) const;
 
   const Weights& w_;
   int n_layers_, heads_, dim_, input_dim_;

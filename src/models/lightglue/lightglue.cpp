@@ -38,12 +38,6 @@ LightGlue::LightGlue(const Weights& weights) : w_(weights) {
   }
 }
 
-std::vector<float> LightGlue::probabilities(Ops& ops, const std::string& name, const TensorPtr& x) const {
-  std::vector<float> v = read(lin(ops, name, x));
-  for (float& p : v) p = sigmoid(p);
-  return v;
-}
-
 TensorPtr LightGlue::lin(Ops& ops, const std::string& name, const TensorPtr& x, Act act, const TensorPtr& residual) const {
   return ops.linear_fused(x, w_.get(name + ".weight"), w_.find(name + ".bias"), act, residual);
 }
@@ -136,13 +130,25 @@ void LightGlue::match(Ops& ops, const Image& im0, const Image& im1, const Option
     if (layer == last) break;  // no early stop or dropping after the last layer
 
     const float th = thresholds_[layer];
+    // Queue confidence and matchability projections for both sides before reading any of them back,
+    // so the GPU flushes once per layer instead of four times.
+    TensorPtr conf_t[2], match_t[2];
+    if (early) {
+      for (int s = 0; s < 2; ++s) conf_t[s] = lin(ops, idx("token_confidence.", layer) + ".token.0", side[s].x);
+    }
+    if (prune) {
+      for (int s = 0; s < 2; ++s) match_t[s] = lin(ops, idx("log_assignment.", layer) + ".matchability", side[s].x);
+    }
     std::vector<float> conf[2];
     if (early) {
       // Stop when the confident share of all keypoints, dropped ones counted as confident, is high enough.
       int low = 0;
       for (int s = 0; s < 2; ++s) {
-        conf[s] = probabilities(ops, idx("token_confidence.", layer) + ".token.0", side[s].x);
-        for (float c : conf[s]) low += c < th;
+        conf[s] = read(conf_t[s]);
+        for (float& c : conf[s]) {
+          c = sigmoid(c);
+          low += c < th;
+        }
       }
       const float ratio = 1.0f - static_cast<float>(low) / static_cast<float>(m + n);
       if (ratio > o.depth_confidence) break;
@@ -152,7 +158,8 @@ void LightGlue::match(Ops& ops, const Image& im0, const Image& im1, const Option
     const float min_matchability = static_cast<float>(1.0 - static_cast<double>(o.width_confidence));
     for (int s = 0; s < 2; ++s) {
       Side& sd = side[s];
-      const std::vector<float> match_p = probabilities(ops, idx("log_assignment.", layer) + ".matchability", sd.x);
+      std::vector<float> match_p = read(match_t[s]);
+      for (float& mp : match_p) mp = sigmoid(mp);
       std::vector<int> keep, ind;
       for (size_t k = 0; k < sd.ind.size(); ++k) {
         (*sd.matchability)[sd.ind[k]] = match_p[k];
