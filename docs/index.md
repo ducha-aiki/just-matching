@@ -21,8 +21,8 @@ their authors'. For real work, FlexGlue and LightGlue are the libraries to depen
 - **Same results as the original**: in FP32 every backend returns the original FlexGlue's and LightGlue's
   matches on the test pairs. FP16 is the fast mode on the GPU backends.
 - **Fast**: LightGlue matches a pair of 2048 keypoints per image in 11 ms on an M5 Pro (Metal, FP16) and in
-  18 ms on an RTX 2070 laptop (CUDA, FP16), and less when it stops early on an easy pair (5 to 9 ms on Metal): in FP16, 5 to 6 times
-  as fast as the original under PyTorch on the same GPU. FlexGlue at full settings (512 px, 9 layers) takes 79 and 141 ms, 1.5 to 2.0 times as
+  14 ms on an RTX 2070 laptop (CUDA, FP16), and less when it stops early on an easy pair (5 to 9 ms on Metal, 6 to 11 ms on CUDA): in FP16, 5 to 7 times
+  as fast as the original under PyTorch on the same GPU. FlexGlue at full settings (512 px, 9 layers) takes 79 and 133 ms, 1.6 to 2.0 times as
   fast as the original.
 - **Which pairs to match**: three levels of covisibility, each built on what the one before computed. A mean
   feature vector per image and a coarse grid of points shortlist the pairs; FlexGlue's own score gives the

@@ -273,9 +273,9 @@ All on the Berlin pair with 2048 keypoints per image, best of 8 runs, match time
 | M5 Pro, Metal | 512, 9 | 299 ms | 3.3 | 376 ms | 2.7 | 79 ms | 13 | 157 ms | 6.4 |
 | | 512, 5 | 169 ms | 5.9 | 215 ms | 4.7 | 47 ms | 21 | 92 ms | 11 |
 | | 384, 9 | 127 ms | 7.9 | 167 ms | 6.0 | 37 ms | 27 | 82 ms | 12 |
-| RTX 2070 Max-Q, CUDA | 512, 9 | 417 ms | 2.4 | 629 ms | 1.6 | 141 ms | 7.1 | 207 ms | 4.8 |
-| | 512, 5 | 245 ms | 4.1 | 360 ms | 2.8 | 83 ms | 12 | 121 ms | 8.3 |
-| | 384, 9 | 190 ms | 5.3 | 249 ms | 4.0 | 54 ms | 19 | 97 ms | 10 |
+| RTX 2070 Max-Q, CUDA | 512, 9 | 343 ms | 2.9 | 629 ms | 1.6 | 133 ms | 7.5 | 207 ms | 4.8 |
+| | 512, 5 | 197 ms | 5.1 | 360 ms | 2.8 | 79 ms | 13 | 121 ms | 8.3 |
+| | 384, 9 | 146 ms | 6.8 | 249 ms | 4.0 | 56 ms | 18 | 97 ms | 10 |
 
 ONNX Runtime with upstream's ONNX models (512 px, 9 layers only): 2452 ms on the M5 Pro's CPU, 660 ms
 with the CUDA provider. Its FP16 matcher returns NaN on the RTX 2070. Its FP32 matcher returns 90
