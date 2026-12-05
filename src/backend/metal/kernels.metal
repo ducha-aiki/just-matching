@@ -193,37 +193,72 @@ kernel void k_patches_vec4(device const real4* x [[buffer(0)]], constant int& h 
       inside ? x[(size_t(sy) * size_t(w) + size_t(sx)) * size_t(c4) + size_t(q)] : real4(0);
 }
 
-// Depthwise 7x7, padding 3. taps: (49, c). 3D grid: (c / 4, w, h) to avoid integer divisions and peel interior pixels.
+// Depthwise 7x7, padding 3. taps: (49, c). 3D grid: (c / 4, ceil(w / 4), h).
+// Each thread computes 4 horizontal pixels x 4 channels, reusing input loads (10 vs 28) and taps (49 vs 196).
 kernel void k_dwconv7(device const real4* x [[buffer(0)]], device const real4* taps [[buffer(1)]],
                       device const real4* bias [[buffer(2)]], constant int& h [[buffer(3)]], constant int& w [[buffer(4)]],
                       constant int& c [[buffer(5)]], device real4* out [[buffer(6)]],
                       uint3 gid [[thread_position_in_grid]]) {
   const int c4 = c >> 2;
-  const int q = int(gid.x), xo = int(gid.y), y = int(gid.z);
-  if (q >= c4 || xo >= w || y >= h) return;
-  float4 acc = float4(bias[q]);
-  if (y >= 3 && y < h - 3 && xo >= 3 && xo < w - 3) {
-    device const real4* xp = x + size_t((y - 3) * w + (xo - 3)) * size_t(c4) + size_t(q);
+  const int q = int(gid.x), x0 = int(gid.y) * 4, y = int(gid.z);
+  if (q >= c4 || x0 >= w || y >= h) return;
+  const float4 b = float4(bias[q]);
+  float4 a0 = b, a1 = b, a2 = b, a3 = b;
+  const size_t row_step = size_t(w) * size_t(c4);
+  if (y >= 3 && y < h - 3 && x0 >= 3 && x0 + 3 < w - 3) {
+    device const real4* xp = x + size_t((y - 3) * w + (x0 - 3)) * size_t(c4) + size_t(q);
     device const real4* tp = taps + size_t(q);
-    const size_t row_step = size_t(w) * size_t(c4);
     for (int ky = 0; ky < 7; ++ky, xp += row_step) {
-      #pragma unroll
-      for (int kx = 0; kx < 7; ++kx, tp += c4) {
-        acc = fma(float4(*tp), float4(xp[size_t(kx) * size_t(c4)]), acc);
-      }
+      float4 v0 = float4(xp[0]);
+      float4 v1 = float4(xp[size_t(c4)]);
+      float4 v2 = float4(xp[size_t(2) * size_t(c4)]);
+      float4 v3 = float4(xp[size_t(3) * size_t(c4)]);
+      float4 t = float4(*tp); tp += c4;
+      a0 = fma(t, v0, a0); a1 = fma(t, v1, a1); a2 = fma(t, v2, a2); a3 = fma(t, v3, a3);
+      float4 v4 = float4(xp[size_t(4) * size_t(c4)]);
+      t = float4(*tp); tp += c4;
+      a0 = fma(t, v1, a0); a1 = fma(t, v2, a1); a2 = fma(t, v3, a2); a3 = fma(t, v4, a3);
+      float4 v5 = float4(xp[size_t(5) * size_t(c4)]);
+      t = float4(*tp); tp += c4;
+      a0 = fma(t, v2, a0); a1 = fma(t, v3, a1); a2 = fma(t, v4, a2); a3 = fma(t, v5, a3);
+      float4 v6 = float4(xp[size_t(6) * size_t(c4)]);
+      t = float4(*tp); tp += c4;
+      a0 = fma(t, v3, a0); a1 = fma(t, v4, a1); a2 = fma(t, v5, a2); a3 = fma(t, v6, a3);
+      float4 v7 = float4(xp[size_t(7) * size_t(c4)]);
+      t = float4(*tp); tp += c4;
+      a0 = fma(t, v4, a0); a1 = fma(t, v5, a1); a2 = fma(t, v6, a2); a3 = fma(t, v7, a3);
+      float4 v8 = float4(xp[size_t(8) * size_t(c4)]);
+      t = float4(*tp); tp += c4;
+      a0 = fma(t, v5, a0); a1 = fma(t, v6, a1); a2 = fma(t, v7, a2); a3 = fma(t, v8, a3);
+      float4 v9 = float4(xp[size_t(9) * size_t(c4)]);
+      t = float4(*tp); tp += c4;
+      a0 = fma(t, v6, a0); a1 = fma(t, v7, a1); a2 = fma(t, v8, a2); a3 = fma(t, v9, a3);
     }
+    device real4* op = out + size_t(y * w + x0) * size_t(c4) + size_t(q);
+    op[0] = real4(a0);
+    op[size_t(c4)] = real4(a1);
+    op[size_t(2) * size_t(c4)] = real4(a2);
+    op[size_t(3) * size_t(c4)] = real4(a3);
   } else {
     for (int ky = 0; ky < 7; ++ky) {
       const int sy = y + ky - 3;
       if (sy < 0 || sy >= h) continue;
-      for (int kx = 0; kx < 7; ++kx) {
-        const int sx = xo + kx - 3;
+      for (int s = 0; s < 10; ++s) {
+        const int sx = x0 - 3 + s;
         if (sx < 0 || sx >= w) continue;
-        acc = fma(float4(taps[(ky * 7 + kx) * c4 + q]), float4(x[size_t(sy * w + sx) * size_t(c4) + size_t(q)]), acc);
+        const float4 v = float4(x[size_t(sy * w + sx) * size_t(c4) + size_t(q)]);
+        if (s < 7) a0 = fma(float4(taps[(ky * 7 + s) * c4 + q]), v, a0);
+        if (s >= 1 && s < 8) a1 = fma(float4(taps[(ky * 7 + s - 1) * c4 + q]), v, a1);
+        if (s >= 2 && s < 9) a2 = fma(float4(taps[(ky * 7 + s - 2) * c4 + q]), v, a2);
+        if (s >= 3) a3 = fma(float4(taps[(ky * 7 + s - 3) * c4 + q]), v, a3);
       }
     }
+    const size_t base = size_t(y * w + x0) * size_t(c4) + size_t(q);
+    out[base] = real4(a0);
+    if (x0 + 1 < w) out[base + size_t(c4)] = real4(a1);
+    if (x0 + 2 < w) out[base + size_t(2) * size_t(c4)] = real4(a2);
+    if (x0 + 3 < w) out[base + size_t(3) * size_t(c4)] = real4(a3);
   }
-  out[size_t(y * w + xo) * size_t(c4) + size_t(q)] = real4(acc);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -522,6 +557,24 @@ kernel void k_pixel_unshuffle2(device const real* x [[buffer(0)]], constant int&
   out[gid] = x[(size_t(sy) * size_t(w) + size_t(sx)) * size_t(c) + size_t(ch)];
 }
 
+// Vectorized (h, w, c) -> (h / 2, w / 2, 4c) for c a multiple of 4. 3D grid: (c / 4, w / 2, h / 2).
+kernel void k_pixel_unshuffle2_vec4(device const real4* x [[buffer(0)]], constant int& h [[buffer(1)]],
+                                    constant int& w [[buffer(2)]], constant int& c4 [[buffer(3)]],
+                                    device real4* out [[buffer(4)]], uint3 gid [[thread_position_in_grid]]) {
+  const int q = int(gid.x), xo = int(gid.y), y = int(gid.z);
+  const int oh = h >> 1, ow = w >> 1;
+  if (q >= c4 || xo >= ow || y >= oh) return;
+  const real4 a = x[(size_t(2 * y) * size_t(w) + size_t(2 * xo)) * size_t(c4) + size_t(q)];
+  const real4 b = x[(size_t(2 * y) * size_t(w) + size_t(2 * xo + 1)) * size_t(c4) + size_t(q)];
+  const real4 c = x[(size_t(2 * y + 1) * size_t(w) + size_t(2 * xo)) * size_t(c4) + size_t(q)];
+  const real4 d = x[(size_t(2 * y + 1) * size_t(w) + size_t(2 * xo + 1)) * size_t(c4) + size_t(q)];
+  device real4* o = out + (size_t(y) * size_t(ow) + size_t(xo)) * size_t(c4) * 4 + size_t(q) * 4;
+  o[0] = real4(a[0], b[0], c[0], d[0]);
+  o[1] = real4(a[1], b[1], c[1], d[1]);
+  o[2] = real4(a[2], b[2], c[2], d[2]);
+  o[3] = real4(a[3], b[3], c[3], d[3]);
+}
+
 inline void resize_source(int i, int out, int in, thread int& i0, thread int& i1, thread float& t) {
   float s = (float(i) + 0.5f) * (float(in) / float(out)) - 0.5f;
   s = max(s, 0.0f);
@@ -543,6 +596,24 @@ kernel void k_resize(device const real* x [[buffer(0)]], constant int& h [[buffe
   const float p00 = float(x[size_t(y0 * w + x0) * size_t(c) + ch]), p01 = float(x[size_t(y0 * w + x1) * size_t(c) + ch]);
   const float p10 = float(x[size_t(y1 * w + x0) * size_t(c) + ch]), p11 = float(x[size_t(y1 * w + x1) * size_t(c) + ch]);
   out[gid] = real((p00 * (1 - tx) + p01 * tx) * (1 - ty) + (p10 * (1 - tx) + p11 * tx) * ty);
+}
+
+// Vectorized bilinear resize for c a multiple of 4. 3D grid: (c / 4, ow, oh).
+kernel void k_resize_vec4(device const real4* x [[buffer(0)]], constant int& h [[buffer(1)]], constant int& w [[buffer(2)]],
+                          constant int& c4 [[buffer(3)]], constant int& oh [[buffer(4)]], constant int& ow [[buffer(5)]],
+                          device real4* out [[buffer(6)]], uint3 gid [[thread_position_in_grid]]) {
+  const int q = int(gid.x), xo = int(gid.y), y = int(gid.z);
+  if (q >= c4 || xo >= ow || y >= oh) return;
+  int y0, y1, x0, x1;
+  float ty, tx;
+  resize_source(y, oh, h, y0, y1, ty);
+  resize_source(xo, ow, w, x0, x1, tx);
+  const float4 p00 = float4(x[size_t(y0 * w + x0) * size_t(c4) + size_t(q)]);
+  const float4 p01 = float4(x[size_t(y0 * w + x1) * size_t(c4) + size_t(q)]);
+  const float4 p10 = float4(x[size_t(y1 * w + x0) * size_t(c4) + size_t(q)]);
+  const float4 p11 = float4(x[size_t(y1 * w + x1) * size_t(c4) + size_t(q)]);
+  out[size_t(y * ow + xo) * size_t(c4) + size_t(q)] =
+      real4((p00 * (1.0f - tx) + p01 * tx) * (1.0f - ty) + (p10 * (1.0f - tx) + p11 * tx) * ty);
 }
 
 // Per token: x / max(|x|, 1e-12). Fallback for arbitrary c.
@@ -607,6 +678,37 @@ kernel void k_rotary_t(device const real* x [[buffer(0)]], device const real* co
   const size_t out_idx = (size_t(tok) * size_t(heads) + size_t(hd)) * size_t(pairs) * 2 + size_t(j) * 2;
   const float2 ab = float2(*(device const real2*)(x + in_idx));
   *(device real2*)(out + out_idx) = real2(ab.x * c - ab.y * s, ab.y * c + ab.x * s);
+}
+
+// Vectorized rotary encoding (2 pairs = 4 channels per thread) when pairs % 2 == 0 and x_off/x_stride % 4 == 0.
+// 3D grid: (pairs / 2, heads, n).
+kernel void k_rotary_vec4(device const real4* x [[buffer(0)]], device const float2* cosv [[buffer(1)]],
+                          device const float2* sinv [[buffer(2)]], constant int& n [[buffer(3)]],
+                          constant int& heads [[buffer(4)]], constant int& pairs2 [[buffer(5)]],
+                          constant int& x_off4 [[buffer(6)]], constant int& x_stride4 [[buffer(7)]],
+                          device real4* out [[buffer(8)]], uint3 gid [[thread_position_in_grid]]) {
+  const int j = int(gid.x), hd = int(gid.y), tok = int(gid.z);
+  if (j >= pairs2 || hd >= heads || tok >= n) return;
+  const float2 c = cosv[size_t(tok) * size_t(pairs2) + size_t(j)];
+  const float2 s = sinv[size_t(tok) * size_t(pairs2) + size_t(j)];
+  const float4 v = float4(x[size_t(tok) * size_t(x_stride4) + size_t(x_off4) + size_t(hd) * size_t(pairs2) + size_t(j)]);
+  out[(size_t(tok) * size_t(heads) + size_t(hd)) * size_t(pairs2) + size_t(j)] =
+      real4(v.x * c.x - v.y * s.x, v.y * c.x + v.x * s.x, v.z * c.y - v.w * s.y, v.w * c.y + v.z * s.y);
+}
+
+// Vectorized rotary encoding with tables in the storage type (LightGlue). 3D grid: (pairs / 2, heads, n).
+kernel void k_rotary_t_vec4(device const real4* x [[buffer(0)]], device const real2* cosv [[buffer(1)]],
+                            device const real2* sinv [[buffer(2)]], constant int& n [[buffer(3)]],
+                            constant int& heads [[buffer(4)]], constant int& pairs2 [[buffer(5)]],
+                            constant int& x_off4 [[buffer(6)]], constant int& x_stride4 [[buffer(7)]],
+                            device real4* out [[buffer(8)]], uint3 gid [[thread_position_in_grid]]) {
+  const int j = int(gid.x), hd = int(gid.y), tok = int(gid.z);
+  if (j >= pairs2 || hd >= heads || tok >= n) return;
+  const float2 c = float2(cosv[size_t(tok) * size_t(pairs2) + size_t(j)]);
+  const float2 s = float2(sinv[size_t(tok) * size_t(pairs2) + size_t(j)]);
+  const float4 v = float4(x[size_t(tok) * size_t(x_stride4) + size_t(x_off4) + size_t(hd) * size_t(pairs2) + size_t(j)]);
+  out[(size_t(tok) * size_t(heads) + size_t(hd)) * size_t(pairs2) + size_t(j)] =
+      real4(v.x * c.x - v.y * s.x, v.y * c.x + v.x * s.x, v.z * c.y - v.w * s.y, v.w * c.y + v.z * s.y);
 }
 
 // out[r] = x[rows[r]], whole rows of c values.
@@ -756,6 +858,26 @@ kernel void k_sample(device const real* x [[buffer(0)]], device const float* pts
   const float p00 = float(x[size_t(y0 * w + x0) * size_t(c) + ch]), p01 = float(x[size_t(y0 * w + x1) * size_t(c) + ch]);
   const float p10 = float(x[size_t(y1 * w + x0) * size_t(c) + ch]), p11 = float(x[size_t(y1 * w + x1) * size_t(c) + ch]);
   out[gid] = real(p00 * (1 - tx) * (1 - ty) + p01 * tx * (1 - ty) + p10 * (1 - tx) * ty + p11 * tx * ty);
+}
+
+// Vectorized bilinear samples for c a multiple of 4. 2D grid: (c / 4, n).
+kernel void k_sample_vec4(device const real4* x [[buffer(0)]], device const float2* pts [[buffer(1)]],
+                          constant int& h [[buffer(2)]], constant int& w [[buffer(3)]], constant int& c4 [[buffer(4)]],
+                          constant int& n [[buffer(5)]], device real4* out [[buffer(6)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+  const int q = int(gid.x), i = int(gid.y);
+  if (q >= c4 || i >= n) return;
+  const float2 pt = pts[i];
+  float fx = clamp((pt.x + 1.0f) * 0.5f * float(w) - 0.5f, 0.0f, float(w - 1));
+  float fy = clamp((pt.y + 1.0f) * 0.5f * float(h) - 0.5f, 0.0f, float(h - 1));
+  const int x0 = int(fx), y0 = int(fy), x1 = min(x0 + 1, w - 1), y1 = min(y0 + 1, h - 1);
+  const float tx = fx - float(x0), ty = fy - float(y0);
+  const float4 p00 = float4(x[size_t(y0 * w + x0) * size_t(c4) + size_t(q)]);
+  const float4 p01 = float4(x[size_t(y0 * w + x1) * size_t(c4) + size_t(q)]);
+  const float4 p10 = float4(x[size_t(y1 * w + x0) * size_t(c4) + size_t(q)]);
+  const float4 p11 = float4(x[size_t(y1 * w + x1) * size_t(c4) + size_t(q)]);
+  out[size_t(i) * size_t(c4) + size_t(q)] =
+      real4(p00 * (1.0f - tx) * (1.0f - ty) + p01 * tx * (1.0f - ty) + p10 * (1.0f - tx) * ty + p11 * tx * ty);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1094,31 +1216,26 @@ using namespace mpp::tensor_ops;
 typedef dextents<int32_t, 2> ext2;
 
 // Product: out (n, cout) = act(scale * x (n, cin) W^T + bias) + residual, with W (cout, cin).
-// Tile: 32 x 64 per threadgroup of 2 SIMD groups (64 threads).
 // Function constants kHasBias, kHasRes, kAct, kHasScale eliminate epilogue branches and dead erf_approx registers.
 // Interior tiles use static extents and cooperative_tensor::store for wide coalesced writes.
-constant int kMmRows = 32;
-constant int kMmCols = 64;
-constant int kMmGroups = 2;
-
-template <typename O>
+template <typename O, int MR, int NR, int NG>
 kernel void k_mm_t(device real* x [[buffer(0)]], device real* w [[buffer(1)]], device const real* bias [[buffer(2)]],
                    device const real* residual [[buffer(3)]], constant int& n [[buffer(4)]], constant int& cin [[buffer(5)]],
                    constant int& cout [[buffer(6)]], constant float& scale [[buffer(7)]], device O* out [[buffer(8)]],
                    uint2 tg [[threadgroup_position_in_grid]]) {
-  constexpr auto desc = matmul2d_descriptor(kMmRows, kMmCols, static_cast<int>(dynamic_extent), false, true);
-  matmul2d<desc, execution_simdgroups<kMmGroups>> op;
+  constexpr auto desc = matmul2d_descriptor(MR, NR, static_cast<int>(dynamic_extent), false, true);
+  matmul2d<desc, execution_simdgroups<NG>> op;
   auto X = tensor<device real, ext2, tensor_inline>(x, ext2(cin, n));
   auto W = tensor<device real, ext2, tensor_inline>(w, ext2(cin, cout));
   auto C = tensor<device O, ext2, tensor_inline>(out, ext2(cout, n));
-  const int r0 = int(tg.y) * kMmRows, c0 = int(tg.x) * kMmCols;
-  const bool interior = (r0 + kMmRows <= n) && (c0 + kMmCols <= cout);
+  const int r0 = int(tg.y) * MR, c0 = int(tg.x) * NR;
+  const bool interior = (r0 + MR <= n) && (c0 + NR <= cout);
 
   if (!kHasBias && !kHasRes && kAct == kNone && !kHasScale) {
     if (interior) {
-      auto tX = X.template slice<dynamic_extent, kMmRows>(0, r0);
-      auto tW = W.template slice<dynamic_extent, kMmCols>(0, c0);
-      auto tC = C.template slice<kMmCols, kMmRows>(c0, r0);
+      auto tX = X.template slice<dynamic_extent, MR>(0, r0);
+      auto tW = W.template slice<dynamic_extent, NR>(0, c0);
+      auto tC = C.template slice<NR, MR>(c0, r0);
       op.run(tX, tW, tC);
     } else {
       auto tX = X.slice(0, r0);
@@ -1130,9 +1247,9 @@ kernel void k_mm_t(device real* x [[buffer(0)]], device real* w [[buffer(1)]], d
   }
 
   if (interior) {
-    auto tX = X.template slice<dynamic_extent, kMmRows>(0, r0);
-    auto tW = W.template slice<dynamic_extent, kMmCols>(0, c0);
-    auto tC = C.template slice<kMmCols, kMmRows>(c0, r0);
+    auto tX = X.template slice<dynamic_extent, MR>(0, r0);
+    auto tW = W.template slice<dynamic_extent, NR>(0, c0);
+    auto tC = C.template slice<NR, MR>(c0, r0);
     auto tile = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
     op.run(tX, tW, tile);
     auto out_tile = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), O>();
@@ -1175,26 +1292,31 @@ kernel void k_mm_t(device real* x [[buffer(0)]], device real* w [[buffer(1)]], d
   }
 }
 
-template [[host_name("k_mm")]] kernel void k_mm_t<real>(
-    device real*, device real*, device const real*, device const real*, constant int&, constant int&, constant int&,
-    constant float&, device real*, uint2);
+#define JMT_MM_INST(NAME, O, MR, NR, NG)                                                                     \
+  template [[host_name(NAME)]] kernel void k_mm_t<O, MR, NR, NG>(                                            \
+      device real*, device real*, device const real*, device const real*, constant int&, constant int&,      \
+      constant int&, constant float&, device O*, uint2);
+JMT_MM_INST("k_mm", real, 32, 64, 2)
 #ifdef JMT_FP16
-template [[host_name("k_mm_f32")]] kernel void k_mm_t<float>(
-    device real*, device real*, device const real*, device const real*, constant int&, constant int&, constant int&,
-    constant float&, device float*, uint2);
+JMT_MM_INST("k_mm_wide", real, 32, 128, 4)
+JMT_MM_INST("k_mm_f32", float, 32, 64, 2)
+#else
+JMT_MM_INST("k_mm_32", real, 32, 32, 2)
 #endif
 
-// Flash attention with D channels per head (64: RM=16, RN=64; 96: RM=16, RN=32), 1 SIMD group per TG.
-template <int D, int RM, int RN>
+// Flash attention with D channels per head, NSG independent SIMD groups per TG (sharing K/V in L1 cache).
+template <int D, int RM, int RN, int NSG>
 kernel void k_attn_t(device real* q [[buffer(0)]], device real* k [[buffer(1)]], device real* v [[buffer(2)]],
                      constant int& P [[buffer(3)]], constant int& S [[buffer(4)]], constant int& heads [[buffer(5)]],
                      constant int& q_off [[buffer(6)]], constant int& q_stride [[buffer(7)]],
                      constant int& k_off [[buffer(8)]], constant int& k_stride [[buffer(9)]],
                      constant int& v_off [[buffer(10)]], constant int& v_stride [[buffer(11)]],
-                     device real* out [[buffer(12)]], uint tg [[threadgroup_position_in_grid]]) {
-  const int C = heads * D, pblocks = (P + RM - 1) / RM;
+                     device real* out [[buffer(12)]], uint tg [[threadgroup_position_in_grid]],
+                     ushort sid [[simdgroup_index_in_threadgroup]]) {
+  const int C = heads * D, pblocks = (P + RM * NSG - 1) / (RM * NSG);
   const int pb = int(tg) % pblocks, hd = int(tg) / pblocks;
-  const int r0 = pb * RM;
+  const int r0 = (pb * NSG + int(sid)) * RM;
+  if (r0 >= P) return;
   constexpr auto logits_desc = matmul2d_descriptor(RM, RN, D, false, true);
   constexpr auto apply_desc =
       matmul2d_descriptor(RM, D, RN, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -1298,10 +1420,11 @@ kernel void k_attn_t(device real* q [[buffer(0)]], device real* k [[buffer(1)]],
   }
 }
 
-template [[host_name("k_attn")]] kernel void k_attn_t<64, 16, 64>(
-    device real*, device real*, device real*, constant int&, constant int&, constant int&, constant int&, constant int&,
-    constant int&, constant int&, constant int&, constant int&, device real*, uint);
-template [[host_name("k_attn_d96")]] kernel void k_attn_t<96, 16, 32>(
-    device real*, device real*, device real*, constant int&, constant int&, constant int&, constant int&, constant int&,
-    constant int&, constant int&, constant int&, constant int&, device real*, uint);
+#define JMT_ATTN_INST(NAME, D, RM, RN, NSG)                                                                         \
+  template [[host_name(NAME)]] kernel void k_attn_t<D, RM, RN, NSG>(                                                \
+      device real*, device real*, device real*, constant int&, constant int&, constant int&, constant int&,         \
+      constant int&, constant int&, constant int&, constant int&, constant int&, device real*, uint, ushort);
+JMT_ATTN_INST("k_attn", 64, 16, 32, 2)
+JMT_ATTN_INST("k_attn_rn64", 64, 16, 64, 2)
+JMT_ATTN_INST("k_attn_d96", 96, 16, 32, 2)
 #endif  // JMT_MPP
