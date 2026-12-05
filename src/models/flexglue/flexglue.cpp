@@ -361,20 +361,33 @@ void FlexGlue::match_read(Pair& p, MatchResult* out) const {
   }
   // Mutual nearest neighbours on the sum of the two squared transfer errors:
   // |prediction of a in image 1 - b|^2 + |a - prediction of b in image 0|^2.
-  auto dist2 = [&](int a, int b) {
-    float dx = q[0][2 * a] - k[1][2 * b], dy = q[0][2 * a + 1] - k[1][2 * b + 1];
-    float ex = k[0][2 * a] - q[1][2 * b], ey = k[0][2 * a + 1] - q[1][2 * b + 1];
-    return dx * dx + dy * dy + ex * ex + ey * ey;
-  };
+  // SoA arrays for image 1 allow auto-vectorization of the inner loop over b.
+  std::vector<float> k1x(n1), k1y(n1), q1x(n1), q1y(n1);
+  for (int b = 0; b < n1; ++b) {
+    k1x[b] = k[1][2 * b];
+    k1y[b] = k[1][2 * b + 1];
+    q1x[b] = q[1][2 * b];
+    q1y[b] = q[1][2 * b + 1];
+  }
   std::vector<int> best0(n0, -1), best1(n1, -1);
-  std::vector<float> d1(n1, 0.0f);
+  std::vector<float> d1(n1, INFINITY);
+  std::vector<float> row_d(n1);
   for (int a = 0; a < n0; ++a) {
-    float best = 0;
+    const float q0x = q[0][2 * a], q0y = q[0][2 * a + 1];
+    const float k0x = k[0][2 * a], k0y = k[0][2 * a + 1];
     for (int b = 0; b < n1; ++b) {
-      float d = dist2(a, b);
-      if (best0[a] < 0 || d < best) best = d, best0[a] = b;
-      if (best1[b] < 0 || d < d1[b]) d1[b] = d, best1[b] = a;
+      const float dx = q0x - k1x[b], dy = q0y - k1y[b];
+      const float ex = k0x - q1x[b], ey = k0y - q1y[b];
+      row_d[b] = dx * dx + dy * dy + ex * ex + ey * ey;
     }
+    float best = INFINITY;
+    int arg = -1;
+    for (int b = 0; b < n1; ++b) {
+      const float d = row_d[b];
+      if (d < best) best = d, arg = b;
+      if (d < d1[b]) d1[b] = d, best1[b] = a;
+    }
+    best0[a] = arg;
   }
   out->matches0.assign(n0, -1);
   out->scores0.assign(n0, 0.0f);

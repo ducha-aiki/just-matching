@@ -741,9 +741,9 @@ class MetalOps : public Ops {
     });
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, c);
     JMT_TAG("dwconv7 c%d %dx%d", c, x.w, x.h);
-    const int c4 = c / 4;
-    const int gx = std::min(32, c4), gy = std::min(x.w, 256 / gx);
-    ctx_->run3d("k_dwconv7", c4, x.w, x.h, gx, gy, 1, x.d(), taps, vec(bias), x.h, x.w, c, out->d());
+    const int c4 = c / 4, w4 = (x.w + 3) / 4;
+    const int gx = std::min(32, c4), gy = std::min(w4, 256 / gx);
+    ctx_->run3d("k_dwconv7", c4, w4, x.h, gx, gy, 1, x.d(), taps, vec(bias), x.h, x.w, c, out->d());
     return out;
   }
 
@@ -863,6 +863,12 @@ class MetalOps : public Ops {
     const MetalTensor& x = dev(xc);
     auto out = std::make_shared<MetalTensor>(ctx_, x.h / 2, x.w / 2, x.c * 4);
     JMT_TAG("pixel_unshuffle2");
+    if ((x.c & 3) == 0) {
+      const int c4 = x.c / 4, ow = x.w / 2, oh = x.h / 2;
+      const int gx = std::min(32, c4), gy = std::min(ow, 256 / gx);
+      ctx_->run3d("k_pixel_unshuffle2_vec4", c4, ow, oh, gx, gy, 1, x.d(), x.h, x.w, c4, out->d());
+      return out;
+    }
     ctx_->run("k_pixel_unshuffle2", checked(out->size()), x.d(), x.h, x.w, x.c, out->d());
     return out;
   }
@@ -872,6 +878,12 @@ class MetalOps : public Ops {
     const MetalTensor& x = dev(xc);
     auto out = std::make_shared<MetalTensor>(ctx_, out_h, out_w, x.c);
     JMT_TAG("resize");
+    if ((x.c & 3) == 0) {
+      const int c4 = x.c / 4;
+      const int gx = std::min(32, c4), gy = std::min(out_w, 256 / gx);
+      ctx_->run3d("k_resize_vec4", c4, out_w, out_h, gx, gy, 1, x.d(), x.h, x.w, c4, out_h, out_w, out->d());
+      return out;
+    }
     ctx_->run("k_resize", checked(out->size()), x.d(), x.h, x.w, x.c, out_h, out_w, out->d());
     return out;
   }
@@ -896,6 +908,13 @@ class MetalOps : public Ops {
     if (static_cast<int>(cos.size()) != x.n() * pairs) fail("rotary: shape mismatch");
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
     JMT_TAG("rotary");
+    if ((pairs & 1) == 0 && (x.offset & 3) == 0 && (x.stride & 3) == 0) {
+      const int p2 = pairs / 2;
+      const int gx = std::min(32, p2), gy = std::min(heads, 256 / gx);
+      ctx_->run3d("k_rotary_vec4", p2, heads, x.n(), gx, gy, 1, x.d(), ctx_->table(cos), ctx_->table(sin),
+                  x.n(), heads, p2, x.offset / 4, x.stride / 4, out->d());
+      return out;
+    }
     const int gx = std::min(32, pairs), gy = std::min(heads, 256 / gx);
     ctx_->run3d("k_rotary", pairs, heads, x.n(), gx, gy, 1, x.d(), ctx_->table(cos), ctx_->table(sin),
                 x.n(), heads, pairs, x.offset, x.stride, out->d());
@@ -910,6 +929,13 @@ class MetalOps : public Ops {
       fail("rotary_keypoints: shape mismatch");
     auto out = std::make_shared<MetalTensor>(ctx_, x.h, x.w, x.c);
     JMT_TAG("rotary");
+    if ((pairs & 1) == 0 && (x.offset & 3) == 0 && (x.stride & 3) == 0) {
+      const int p2 = pairs / 2;
+      const int gx = std::min(32, p2), gy = std::min(heads, 256 / gx);
+      ctx_->run3d("k_rotary_t_vec4", p2, heads, x.n(), gx, gy, 1, x.d(), c.d(), sn.d(),
+                  x.n(), heads, p2, x.offset / 4, x.stride / 4, out->d());
+      return out;
+    }
     const int gx = std::min(32, pairs), gy = std::min(heads, 256 / gx);
     ctx_->run3d("k_rotary_t", pairs, heads, x.n(), gx, gy, 1, x.d(), c.d(), sn.d(),
                 x.n(), heads, pairs, x.offset, x.stride, out->d());
@@ -974,7 +1000,8 @@ class MetalOps : public Ops {
     const int P = q.n(), S = k.n();
     if (ctx_->mpp()) {
       JMT_TAG("attention P %d S %d", P, S);
-      ctx_->run_groups(D == 64 ? "k_attn" : "k_attn_d96", static_cast<long long>(heads) * ((P + 15) / 16), 32,
+      const char* kname = D == 96 ? "k_attn_d96" : (ctx_->fp16() && S <= 2048 ? "k_attn_rn64" : "k_attn");
+      ctx_->run_groups(kname, static_cast<long long>(heads) * ((P + 31) / 32), 64,
                        q.d(), k.d(), v.d(), P, S, heads, q.offset, q.stride, k.offset, k.stride, v.offset, v.stride,
                        out->d());
       return out;
@@ -1010,6 +1037,12 @@ class MetalOps : public Ops {
     std::memcpy(p.host(), pts, static_cast<size_t>(n) * 2 * sizeof(float));
     auto out = std::make_shared<MetalTensor>(ctx_, 1, n, x.c);
     JMT_TAG("sample");
+    if ((x.c & 3) == 0) {
+      const int c4 = x.c / 4;
+      const int gx = std::min(64, c4), gy = std::min(n, 256 / gx);
+      ctx_->run2d("k_sample_vec4", c4, n, gx, gy, x.d(), p.view(), x.h, x.w, c4, n, out->d());
+      return out;
+    }
     ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), p.view(), x.h, x.w, x.c, n, out->d());
     return out;
   }
@@ -1057,6 +1090,12 @@ class MetalOps : public Ops {
     const int n = pts.n();
     auto out = std::make_shared<MetalTensor>(ctx_, 1, n, x.c);
     JMT_TAG("sample");
+    if ((x.c & 3) == 0) {
+      const int c4 = x.c / 4;
+      const int gx = std::min(64, c4), gy = std::min(n, 256 / gx);
+      ctx_->run2d("k_sample_vec4", c4, n, gx, gy, x.d(), pts.d(), x.h, x.w, c4, n, out->d());
+      return out;
+    }
     ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), pts.d(), x.h, x.w, x.c, n, out->d());
     return out;
   }
@@ -1095,14 +1134,24 @@ class MetalOps : public Ops {
     return out;
   }
 
-  // out (h * w, out_c) = act(x (h * w, in_c) W^T + bias) + residual, with W (out_c, in_c). Tile 32 x 64, 2 SGs.
+  // out (h * w, out_c) = act(x (h * w, in_c) W^T + bias) + residual, with W (out_c, in_c).
   TensorPtr mm(View x, int h, int w, int in_c, View weights, const Param* bias, int out_c, Act act, const TensorPtr& residual) {
     auto out = std::make_shared<MetalTensor>(ctx_, h, w, out_c);
     const int n = h * w;
     const int spec = Context::make_spec(bias != nullptr, residual != nullptr, act_code(act), false);
-    ctx_->run_groups2_spec("k_mm", spec, (out_c + 63) / 64, (n + 31) / 32, 64,
-                           x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
-                           n, in_c, out_c, 1.0f, out->d());
+    if (ctx_->fp16() && n >= 512 && out_c >= 512) {
+      ctx_->run_groups2_spec("k_mm_wide", spec, (out_c + 127) / 128, (n + 31) / 32, 128,
+                             x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
+                             n, in_c, out_c, 1.0f, out->d());
+    } else if (!ctx_->fp16() && n >= 256 && out_c >= 256) {
+      ctx_->run_groups2_spec("k_mm_32", spec, (out_c + 31) / 32, (n + 31) / 32, 64,
+                             x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
+                             n, in_c, out_c, 1.0f, out->d());
+    } else {
+      ctx_->run_groups2_spec("k_mm", spec, (out_c + 63) / 64, (n + 31) / 32, 64,
+                             x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights,
+                             n, in_c, out_c, 1.0f, out->d());
+    }
     return out;
   }
 

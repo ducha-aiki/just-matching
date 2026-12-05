@@ -2,28 +2,34 @@
 // browser against Emscripten's emdawnwebgpu. The kernels are in kernels.wgsl, compiled at run time.
 // The context (batching, uniform ring, error scopes, read-back) follows just-keypoints' WebGPU backend.
 //
-// Every tensor is its own storage buffer. Dispatches are encoded into one compute pass and submitted when
-// the host needs a value (Tensor::read), writes a buffer, or calls flush: a write is queued after
-// everything submitted before it, so flushing first keeps host writes in program order, and a buffer
-// returned to the pool can be reused at once (dispatches run in order).
+// Every tensor owns a shared storage buffer plus an optional (offset, stride) channel view so `slice` is
+// zero-copy. Dispatches are encoded into one compute pass and submitted when the host needs a value
+// (Tensor::read), writes a buffer, or calls flush: a write is queued after everything submitted before it,
+// so flushing first keeps host writes in program order, and a buffer returned to the pool can be reused at
+// once (dispatches run in order).
 //
 // Scalar arguments go into a ring of 256-byte uniform slots, one per dispatch, written just before the
 // submission. Each dispatch gets its own bind group: binding 0 is its slot, buffers follow in the order
 // they are passed.
 //
-// Precision: FP16 needs the shader-f16 feature: tensors and weights are stored as f16, arithmetic is f32.
-// The logits of the read-out and its results are f32 in both modes. WGSL cannot turn off contraction into
-// fused multiply-adds, so FP32 results differ from the CPU backend in the last bits.
+// Precision: FP16 needs the shader-f16 feature: tensors and weights are stored as f16, arithmetic is f32
+// (or f16 outer-product FMA flushed to f32 every 32 elements for GEMM/attention). The logits of the read-out
+// and its results are f32 in both modes. WGSL cannot turn off contraction into fused multiply-adds, so FP32
+// results differ from the CPU backend in the last bits.
 //
-// Environment: JMT_WEBGPU_DUMP=DIR writes every kernel module to DIR (debugging aid). JMT_WEBGPU_PROFILE=1
-// waits for every dispatch and prints the wall time per kernel when the backend is destroyed (includes
-// a round trip per dispatch; for the shares, not the totals).
+// Environment:
+//   JMT_WEBGPU_DUMP=DIR          writes every compiled kernel module to DIR
+//   JMT_WEBGPU_PROFILE=1         syncs every dispatch and prints per-kernel wall time on teardown
+//   JMT_WEBGPU_MM=r{R}c{C}       forces direct tile GEMM with R x C elements per thread
+//   JMT_WEBGPU_SUBGROUPS=0       disables WebGPU subgroups kernels (tests standard WGSL fallback)
+//   JMT_WEBGPU_SUBGROUP_MATRIX=0 disables Dawn chromium_experimental_subgroup_matrix kernels
+//   JMT_WEBGPU_ATTN_ANY=1        forces generic k_attn_any attention kernel
 #include <webgpu/webgpu.h>
 
 #include <algorithm>
-#include <cmath>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,19 +56,30 @@ namespace {
 
 enum : int { kGelu = 0, kRelu = 1, kNone = 2 };
 int act_code(Act a) { return a == Act::Gelu ? kGelu : a == Act::Relu ? kRelu : kNone; }
+int make_ep(bool has_bias, bool has_res, bool has_scale, Act act) {
+  return (has_bias ? 1 : 0) | (has_res ? 2 : 0) | (has_scale ? 4 : 0) | (act_code(act) << 3);
+}
 
 constexpr uint32_t kThreads = 256;       // threads per group of the 1-D kernels
 constexpr uint32_t kMaxGroupsX = 65535;  // WebGPU's guaranteed groups per dimension
 constexpr uint64_t kSlotBytes = 256;     // one dispatch's scalars; minUniformBufferOffsetAlignment at most
 constexpr uint32_t kSlotWords = kSlotBytes / 4;
 // Dispatches per submission before a flush. Windows resets the GPU (TDR, DXGI_ERROR_DEVICE_HUNG) when one
-// submission runs past about 2 s: a FlexGlue pair is some 800 dispatches, 5 s on an RTX 2070 through D3D12 in
-// FP32, and went as one submission at 4096 (256 still failed, 64 held). 16 keep a submission well under that on
-// a slower GPU too, and cost nothing measurable there: the error scopes are popped without waiting.
+// submission runs past ~2 s, so keep batches small there; on macOS/Linux/browser a larger batch amortizes
+// submit and error-scope overhead.
+#ifdef _WIN32
 constexpr uint32_t kSlots = 16;
-constexpr int kReadoutCells = 8192;      // cells per query that k_readout holds (128 threads x 64)
+#else
+constexpr uint32_t kSlots = 128;
+#endif
+constexpr int kReadoutCells = 8192;  // cells per query that fallback k_readout holds (128 threads x 64)
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("webgpu: " + what); }
+
+bool env_disabled(const char* name) {
+  const char* v = std::getenv(name);
+  return v && std::string(v) == "0";
+}
 
 WGPUStringView sv(const char* s) { return WGPUStringView{s, WGPU_STRLEN}; }
 WGPUStringView sv(const std::string& s) { return WGPUStringView{s.data(), s.size()}; }
@@ -76,7 +93,7 @@ int checked(long long n) {
   return static_cast<int>(n);
 }
 
-// Buffer sizes: multiples of 16 bytes, so any array<vec4<f32>> view of them is whole.
+// Buffer sizes: multiples of 16 bytes, so any array<vec4<f32>> / array<vec4<u32>> view of them is whole.
 uint64_t round16(uint64_t bytes) { return std::max<uint64_t>(16, (bytes + 15) / 16 * 16); }
 
 // A whole buffer bound to a kernel argument.
@@ -159,6 +176,9 @@ class Context {
   }
 
   bool fp16() const { return fp16_; }
+  bool subgroups() const { return subgroups_; }
+  bool subgroups32() const { return subgroups32_; }
+  bool sgm_f32() const { return sgm_f32_; }
   size_t elem() const { return fp16_ ? 2 : 4; }
   uint64_t max_binding() const { return std::min(limits_.maxStorageBufferBindingSize, limits_.maxBufferSize); }
   long buffers_created() const { return buffers_created_; }
@@ -172,7 +192,7 @@ class Context {
     dispatch(name, k, (static_cast<uint64_t>(n) + kThreads - 1) / kThreads, args...);
   }
 
-  // Encodes `name` over `groups` workgroups (sections with `//@group`).
+  // Encodes `name` over `groups` workgroups (sections with `//@group` or `//@group_sg`).
   template <typename... Args>
   void run_groups(const std::string& name, long long groups, const Args&... args) {
     if (groups <= 0) return;
@@ -389,10 +409,11 @@ class Context {
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
     double total = 0;
     for (const auto& r : rows) total += r.second.ms;
-    std::fprintf(stderr, "\njmt webgpu profile: %.1f ms (wall time, a round trip per dispatch)\n%-24s %10s %7s %6s\n", total,
+    std::fprintf(stderr, "\njmt webgpu profile: %.1f ms (wall time, a round trip per dispatch)\n%-28s %10s %7s %6s\n", total,
                  "kernel", "ms", "share", "calls");
     for (const auto& r : rows)
-      std::fprintf(stderr, "%-24s %10.2f %6.1f%% %6ld\n", r.first.c_str(), r.second.ms, 100.0 * r.second.ms / total, r.second.calls);
+      std::fprintf(stderr, "%-28s %10.2f %6.1f%% %6ld\n", r.first.c_str(), r.second.ms, 100.0 * r.second.ms / total,
+                   r.second.calls);
   }
 
   View upload(const void* data, size_t bytes) {
@@ -490,10 +511,24 @@ class Context {
   }
 
   void create_device() {
+    const bool allow_sg = !env_disabled("JMT_WEBGPU_SUBGROUPS");
+#ifndef __EMSCRIPTEN__
+    const bool allow_sgm = allow_sg && !fp16_ && !env_disabled("JMT_WEBGPU_SUBGROUP_MATRIX");
+#endif
+
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     const WGPUInstanceFeatureName feature = WGPUInstanceFeatureName_TimedWaitAny;
     idesc.requiredFeatureCount = 1;
     idesc.requiredFeatures = &feature;
+#ifndef __EMSCRIPTEN__
+    const char* unsafe_toggle = "allow_unsafe_apis";
+    WGPUDawnTogglesDescriptor itoggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
+    if (allow_sgm) {
+      itoggles.enabledToggleCount = 1;
+      itoggles.enabledToggles = &unsafe_toggle;
+      idesc.nextInChain = &itoggles.chain;
+    }
+#endif
     instance_ = wgpuCreateInstance(&idesc);
     if (!instance_) fail("no WebGPU instance");
 
@@ -511,16 +546,44 @@ class Context {
     wait(wgpuInstanceRequestAdapter(instance_, &aopt, acb));
     if (!adapter_) fail("no adapter" + (amsg.empty() ? "" : ": " + amsg));
 
+    const bool has_sg = allow_sg && wgpuAdapterHasFeature(adapter_, WGPUFeatureName_Subgroups);
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+#ifndef __EMSCRIPTEN__
+    const bool has_sgm =
+        allow_sgm && has_sg && wgpuAdapterHasFeature(adapter_, WGPUFeatureName_ChromiumExperimentalSubgroupMatrix);
+    WGPUAdapterPropertiesSubgroupMatrixConfigs sgm_props = WGPU_ADAPTER_PROPERTIES_SUBGROUP_MATRIX_CONFIGS_INIT;
+    if (has_sgm) info.nextInChain = &sgm_props.chain;
+#endif
     bool not_a_gpu = false;
     std::string name;
+    uint32_t sg_min = 0, sg_max = 0;
     if (wgpuAdapterGetInfo(adapter_, &info) == WGPUStatus_Success) {
       name = str(info.device);
       // Dawn's null backend runs no shaders, and a CPU adapter is slower than the CPU backend.
       not_a_gpu = info.backendType == WGPUBackendType_Null || info.adapterType == WGPUAdapterType_CPU;
+      sg_min = info.subgroupMinSize;
+      sg_max = info.subgroupMaxSize;
+#ifndef __EMSCRIPTEN__
+      if (has_sgm) {
+        for (size_t i = 0; i < sgm_props.configCount; ++i) {
+          const auto& c = sgm_props.configs[i];
+          if (c.componentType == WGPUSubgroupMatrixComponentType_F32 &&
+              c.resultComponentType == WGPUSubgroupMatrixComponentType_F32 && c.M == 8 && c.N == 8 && c.K == 8 &&
+              c.minSubgroupSize <= 32 && c.maxSubgroupSize >= 32) {
+            sgm_f32_ = true;
+            break;
+          }
+        }
+        wgpuAdapterPropertiesSubgroupMatrixConfigsFreeMembers(sgm_props);
+      }
+#endif
       wgpuAdapterInfoFreeMembers(info);
     }
     if (not_a_gpu) fail("no GPU adapter (only " + (name.empty() ? std::string("a software one") : name) + ")");
+    subgroups_ = has_sg && sg_min >= 8;
+    subgroups32_ = has_sg && sg_min == 32 && sg_max == 32;
+    if (!subgroups32_) sgm_f32_ = false;
+
     WGPULimits have = WGPU_LIMITS_INIT;
     if (wgpuAdapterGetLimits(adapter_, &have) != WGPUStatus_Success) fail("adapter limits unavailable");
     if (fp16_ && !wgpuAdapterHasFeature(adapter_, WGPUFeatureName_ShaderF16))
@@ -530,13 +593,16 @@ class Context {
     WGPULimits want = WGPU_LIMITS_INIT;
     want.maxStorageBufferBindingSize = have.maxStorageBufferBindingSize;
     want.maxBufferSize = have.maxBufferSize;
+    std::vector<WGPUFeatureName> req;
+    if (fp16_) req.push_back(WGPUFeatureName_ShaderF16);
+    if (subgroups_) req.push_back(WGPUFeatureName_Subgroups);
+#ifndef __EMSCRIPTEN__
+    if (sgm_f32_) req.push_back(WGPUFeatureName_ChromiumExperimentalSubgroupMatrix);
+#endif
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.requiredLimits = &want;
-    const WGPUFeatureName f16 = WGPUFeatureName_ShaderF16;
-    if (fp16_) {
-      ddesc.requiredFeatureCount = 1;
-      ddesc.requiredFeatures = &f16;
-    }
+    ddesc.requiredFeatureCount = req.size();
+    ddesc.requiredFeatures = req.empty() ? nullptr : req.data();
     ddesc.uncapturedErrorCallbackInfo.callback = [](WGPUDevice const*, WGPUErrorType, WGPUStringView m, void* u1,
                                                     void*) { *static_cast<std::string*>(u1) = str(m); };
     ddesc.uncapturedErrorCallbackInfo.userdata1 = &device_error_;
@@ -560,11 +626,11 @@ class Context {
     if (!device_) fail("no device" + (dmsg.empty() ? "" : ": " + dmsg));
   }
 
-  // The module of one kernel instance: header, prelude, its section, the entry point. The instance name
-  // is the section's name followed by `_r{R}c{C}` (replaces $R and $C) and `_f32` (the output is f32),
-  // each optional.
+  // The module of one kernel instance: enables, alias, prelude, its section, and the entry point.
+  // Instance name format: `<base>[_r{R}c{C}][_ep{N}][_f32]`.
   std::string module_source(const std::string& name, Kernel* k) const {
     std::string base = name, out_type = "real", R = "1", C = "4";
+    int ep = kNone << 3;
     auto strip = [&](const std::string& suffix) {
       if (base.size() > suffix.size() && base.compare(base.size() - suffix.size(), suffix.size(), suffix) == 0) {
         base.resize(base.size() - suffix.size());
@@ -572,7 +638,15 @@ class Context {
       }
       return false;
     };
-    if (strip("_f32")) out_type = "f32";
+    if (!source_.kernels.count(base) && strip("_f32")) out_type = "f32";
+    const size_t ep_pos = base.rfind("_ep");
+    if (ep_pos != std::string::npos && !source_.kernels.count(base)) {
+      const std::string tail = base.substr(ep_pos + 3);
+      if (!tail.empty() && std::all_of(tail.begin(), tail.end(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; })) {
+        ep = std::atoi(tail.c_str());
+        base.resize(ep_pos);
+      }
+    }
     const size_t rc = base.rfind("_r");
     if (rc != std::string::npos && !source_.kernels.count(base)) {
       const std::string tail = base.substr(rc + 2);
@@ -582,13 +656,25 @@ class Context {
     auto it = source_.kernels.find(base);
     if (it == source_.kernels.end()) fail("kernel " + name + " not found");
     std::string body = it->second;
+    body = replace_all(body, "$BIAS", (ep & 1) ? "true" : "false");
+    body = replace_all(body, "$RES", (ep & 2) ? "true" : "false");
+    body = replace_all(body, "$SCALE", (ep & 4) ? "true" : "false");
+    body = replace_all(body, "$ACT", std::to_string((ep >> 3) & 3));
     body = replace_all(body, "$O", out_type);
     body = replace_all(body, "$R", R);
     body = replace_all(body, "$C", C);
     k->bindings = occurrences(body, "@binding(");
     std::string entry;
+    const size_t gsg = body.find("//@group_sg ");
     const size_t g = body.find("//@group ");
-    if (g != std::string::npos) {
+    if (gsg != std::string::npos) {
+      k->group = true;
+      const int size = std::atoi(body.c_str() + gsg + 12);
+      entry = "\n@compute @workgroup_size(" + std::to_string(size) +
+              ") fn main(@builtin(workgroup_id) wg: vec3u, @builtin(num_workgroups) nw: vec3u, "
+              "@builtin(local_invocation_index) li: u32, @builtin(subgroup_id) sg: u32, "
+              "@builtin(subgroup_invocation_id) lane: u32) {\n  group(wg.y * nw.x + wg.x, li, sg, lane);\n}\n";
+    } else if (g != std::string::npos) {
       k->group = true;
       const int size = std::atoi(body.c_str() + g + 9);
       entry = "\n@compute @workgroup_size(" + std::to_string(size) +
@@ -599,7 +685,14 @@ class Context {
               "@builtin(num_workgroups) nw: vec3u, @builtin(local_invocation_index) li: u32) {\n"
               "  run((wg.y * nw.x + wg.x) * 256u + li);\n}\n";
     }
-    const std::string header = fp16_ ? "enable f16;\nalias real = f16;\n" : "alias real = f32;\n";
+    std::string header;
+    if (fp16_) header += "enable f16;\n";
+    if (body.find("//@sgm") != std::string::npos) {
+      header += "enable subgroups;\nenable chromium_experimental_subgroup_matrix;\n";
+    } else if (body.find("//@subgroups") != std::string::npos) {
+      header += "enable subgroups;\n";
+    }
+    header += fp16_ ? "alias real = f16;\n" : "alias real = f32;\n";
     return header + source_.prelude + body + entry;
   }
 
@@ -634,6 +727,9 @@ class Context {
   };
 
   bool fp16_ = false;
+  bool subgroups_ = false;
+  bool subgroups32_ = false;
+  bool sgm_f32_ = false;
   Source source_;
   WGPUInstance instance_ = nullptr;
   WGPUAdapter adapter_ = nullptr;
@@ -676,26 +772,58 @@ class Buffer {
 };
 
 // Elements are in the backend's storage type (f32 or f16), or f32 when `f32` is set.
+// A zero-copy channel slice shares `buf` with its parent and sets `offset` / `stride`.
 struct GpuTensor : Tensor {
   ContextPtr ctx;
   bool half;
-  Buffer buf;
+  std::shared_ptr<Buffer> buf;
+  int offset = 0;
+  int stride = 0;
+
   GpuTensor(const ContextPtr& ctx_, int h_, int w_, int c_, bool f32 = false)
-      : ctx(ctx_), half(ctx_->fp16() && !f32),
-        buf(ctx_, static_cast<size_t>(h_) * w_ * c_ * (half ? sizeof(uint16_t) : sizeof(float))) {
+      : ctx(ctx_),
+        half(ctx_->fp16() && !f32),
+        buf(std::make_shared<Buffer>(ctx_, static_cast<size_t>(h_) * w_ * c_ * (half ? sizeof(uint16_t) : sizeof(float)))),
+        offset(0),
+        stride(c_) {
     h = h_, w = w_, c = c_;
   }
+  GpuTensor(const GpuTensor& parent, int first, int count)
+      : ctx(parent.ctx), half(parent.half), buf(parent.buf), offset(parent.offset + first), stride(parent.stride) {
+    h = parent.h, w = parent.w, c = count;
+  }
+
+  bool is_contiguous() const { return offset == 0 && stride == c; }
+
   void read(float* dst) const override {
-    const size_t count = size();
+    const int tokens = n();
+    if (tokens == 0 || c == 0) return;
+    if (is_contiguous()) {
+      const size_t count = size();
+      if (half) {
+        std::vector<uint16_t> v(count);
+        ctx->read(buf->view().buffer, v.data(), count * 2);
+        for (size_t i = 0; i < count; ++i) dst[i] = half_to_float(v[i]);
+      } else {
+        ctx->read(buf->view().buffer, dst, count * 4);
+      }
+      return;
+    }
+    const size_t total = static_cast<size_t>(tokens) * stride;
     if (half) {
-      std::vector<uint16_t> v(count);
-      ctx->read(buf.view().buffer, v.data(), count * 2);
-      for (size_t i = 0; i < count; ++i) dst[i] = half_to_float(v[i]);
+      std::vector<uint16_t> v(total);
+      ctx->read(buf->view().buffer, v.data(), total * 2);
+      for (int t = 0; t < tokens; ++t)
+        for (int j = 0; j < c; ++j) dst[static_cast<size_t>(t) * c + j] = half_to_float(v[static_cast<size_t>(t) * stride + offset + j]);
     } else {
-      ctx->read(buf.view().buffer, dst, count * 4);
+      std::vector<float> v(total);
+      ctx->read(buf->view().buffer, v.data(), total * 4);
+      for (int t = 0; t < tokens; ++t)
+        std::memcpy(dst + static_cast<size_t>(t) * c, v.data() + static_cast<size_t>(t) * stride + offset,
+                    static_cast<size_t>(c) * sizeof(float));
     }
   }
-  View d() const { return buf.view(); }
+  View d() const { return buf->view(); }
 };
 using GpuPtr = std::shared_ptr<GpuTensor>;
 
@@ -704,9 +832,11 @@ const GpuTensor& dev(const TensorPtr& t) { return static_cast<const GpuTensor&>(
 class WebGpuOps : public Ops {
  public:
   explicit WebGpuOps(bool fp16) : ctx_(std::make_shared<Context>(fp16)) {
-    if (const char* e = std::getenv("JMT_WEBGPU_MM"))
+    if (const char* e = std::getenv("JMT_WEBGPU_MM")) {
       if (std::sscanf(e, "r%dc%d", &mm_rows_, &mm_cols_) != 2 || mm_rows_ % 4 || mm_cols_ % 4 || mm_rows_ < 4 || mm_cols_ < 4)
         fail("JMT_WEBGPU_MM: r{R}c{C} with R and C multiples of 4");
+      mm_override_ = true;
+    }
 #ifndef __EMSCRIPTEN__
     threads_ = std::max(1u, std::thread::hardware_concurrency());
 #endif
@@ -716,7 +846,7 @@ class WebGpuOps : public Ops {
     auto out = std::make_shared<GpuTensor>(ctx_, h, w, c);
     std::vector<uint8_t> bytes;
     ctx_->store(data, out->size(), &bytes);
-    out->buf.write(bytes.data(), bytes.size());
+    out->buf->write(bytes.data(), bytes.size());
     return out;
   }
 
@@ -756,20 +886,83 @@ class WebGpuOps : public Ops {
 
   TensorPtr linear_fused(const TensorPtr& xp, const Param& weight, const Param* bias, Act act,
                          const TensorPtr& residual) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    TensorPtr rc = residual ? contiguous(residual) : nullptr;
+    const GpuTensor& x = dev(xc);
     const int out_c = weight.shape[0], in_c = weight.shape[1];
     if (weight.shape.size() != 2 || in_c != x.c) fail("linear: shape mismatch");
-    if (residual && (residual->n() != x.n() || residual->c != out_c)) fail("linear: residual shape mismatch");
-    return mm(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, act, residual, 1.0f, false);
+    if (rc && (rc->n() != x.n() || rc->c != out_c)) fail("linear: residual shape mismatch");
+    const int n = x.n();
+    const int ep = make_ep(bias != nullptr, rc != nullptr, false, act);
+    if (!mm_override_) {
+      if (out_c <= 8 && ctx_->subgroups32()) {
+        auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, out_c);
+        View w = stored(weight);
+        ctx_->run_groups("k_matvec_sg_ep" + std::to_string(ep), (static_cast<long long>(n) * out_c + 3) / 4, x.d(), w,
+                         bias ? vec(*bias) : w, rc ? dev(rc).d() : w, out->d(), n, in_c, out_c, 1.0f);
+        return out;
+      }
+      if (ctx_->fp16() && in_c % 8 == 0 && out_c % 8 == 0) {
+        auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, out_c);
+        View wt = transposed(weight);
+        const long long groups = static_cast<long long>((out_c + 63) / 64) * ((n + 63) / 64);
+        ctx_->run_groups("k_mm_f16_outer8_ep" + std::to_string(ep), groups, x.d(), wt, bias ? vec(*bias) : wt,
+                         rc ? dev(rc).d() : wt, out->d(), n, in_c, out_c, 1.0f);
+        return out;
+      }
+      if (!ctx_->fp16() && ctx_->sgm_f32() && in_c % 16 == 0 && n >= 8 && out_c >= 8) {
+        auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, out_c);
+        View w = stored(weight);
+        const long long groups = static_cast<long long>((out_c + 63) / 64) * ((n + 63) / 64);
+        ctx_->run_groups("k_mm_sgm_f32_ep" + std::to_string(ep), groups, x.d(), w, bias ? vec(*bias) : w,
+                         rc ? dev(rc).d() : w, out->d(), n, in_c, out_c, 1.0f);
+        return out;
+      }
+      if (!ctx_->fp16() && !ctx_->sgm_f32() && in_c % 4 == 0 && out_c % 4 == 0) {
+        auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, out_c);
+        View wt = transposed(weight);
+        const long long groups = static_cast<long long>((out_c + 63) / 64) * ((n + 63) / 64);
+        ctx_->run_groups("k_mm_f32_outer4_ep" + std::to_string(ep), groups, x.d(), wt, bias ? vec(*bias) : wt,
+                         rc ? dev(rc).d() : wt, out->d(), n, in_c, out_c, 1.0f);
+        return out;
+      }
+    }
+    return mm_direct(x.d(), x.h, x.w, in_c, stored(weight), bias, out_c, act, rc, 1.0f, false);
   }
 
   TensorPtr conv(const TensorPtr& xp, const Param& weight, const Param& bias, int k, int stride, int pad) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     const int out_c = weight.shape[0], in_c = weight.shape[1];
     if (weight.shape.size() != 4 || in_c != x.c || weight.shape[2] != k) fail("conv: shape mismatch");
     const int oh = (x.h + 2 * pad - k) / stride + 1, ow = (x.w + 2 * pad - k) / stride + 1, cols = k * k * in_c;
     auto patches = std::make_shared<GpuTensor>(ctx_, oh, ow, cols);
-    ctx_->run("k_patches", static_cast<long long>(patches->size()), x.d(), patches->d(), x.h, x.w, x.c, k, stride, pad, oh, ow);
+    if (x.c % 4 == 0) {
+      const int c4 = x.c / 4;
+      ctx_->run("k_patches_vec4", static_cast<long long>(oh) * ow * k * k * c4, x.d(), patches->d(), x.h, x.w, c4, k, stride,
+                pad, oh, ow);
+    } else {
+      ctx_->run("k_patches", static_cast<long long>(patches->size()), x.d(), patches->d(), x.h, x.w, x.c, k, stride, pad, oh, ow);
+    }
+    const int n = oh * ow;
+    const int ep = make_ep(true, false, false, Act::None);
+    const bool use_outer_f16 = !mm_override_ && ctx_->fp16() && cols % 8 == 0 && out_c % 8 == 0;
+    const bool use_outer_f32 = !mm_override_ && !ctx_->fp16() && !ctx_->sgm_f32() && cols % 4 == 0 && out_c % 4 == 0;
+    if (use_outer_f16 || use_outer_f32) {
+      // (out, in, k, k) -> (k * k * in, out) for outer-product GEMM.
+      View wt = ctx_->param(weight.data, kPatchTransposed, static_cast<size_t>(cols) * out_c, false, [&](float* dst) {
+        for (int o = 0; o < out_c; ++o)
+          for (int ch = 0; ch < in_c; ++ch)
+            for (int t = 0; t < k * k; ++t)
+              dst[static_cast<size_t>(t * in_c + ch) * out_c + o] =
+                  weight.data[(static_cast<size_t>(o) * in_c + ch) * k * k + t];
+      });
+      auto out = std::make_shared<GpuTensor>(ctx_, oh, ow, out_c);
+      const long long groups = static_cast<long long>((out_c + 63) / 64) * ((n + 63) / 64);
+      const std::string kname = (use_outer_f16 ? "k_mm_f16_outer8_ep" : "k_mm_f32_outer4_ep") + std::to_string(ep);
+      ctx_->run_groups(kname, groups, patches->d(), wt, vec(bias), wt, out->d(), n, cols, out_c, 1.0f);
+      return out;
+    }
     // (out, in, k, k) -> (out, k * k * in), columns ordered as the patches: (ky, kx, channel).
     View w = ctx_->param(weight.data, kPatchOrder, static_cast<size_t>(out_c) * cols, false, [&](float* dst) {
       for (int o = 0; o < out_c; ++o)
@@ -777,11 +970,19 @@ class WebGpuOps : public Ops {
           for (int t = 0; t < k * k; ++t)
             dst[static_cast<size_t>(o) * cols + t * in_c + ch] = weight.data[(static_cast<size_t>(o) * in_c + ch) * k * k + t];
     });
-    return mm(patches->d(), oh, ow, cols, w, &bias, out_c, Act::None, nullptr, 1.0f, false);
+    if (!mm_override_ && !ctx_->fp16() && ctx_->sgm_f32() && cols % 16 == 0 && n >= 8 && out_c >= 8) {
+      auto out = std::make_shared<GpuTensor>(ctx_, oh, ow, out_c);
+      const long long groups = static_cast<long long>((out_c + 63) / 64) * ((n + 63) / 64);
+      ctx_->run_groups("k_mm_sgm_f32_ep" + std::to_string(ep), groups, patches->d(), w, vec(bias), w, out->d(), n, cols, out_c,
+                       1.0f);
+      return out;
+    }
+    return mm_direct(patches->d(), oh, ow, cols, w, &bias, out_c, Act::None, nullptr, 1.0f, false);
   }
 
   TensorPtr dwconv7(const TensorPtr& xp, const Param& weight, const Param& bias) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     const int c = x.c;
     if (c % 4 != 0) fail("dwconv7: channels must be a multiple of 4");
     View taps = ctx_->param(weight.data, kTaps, static_cast<size_t>(49) * c, false, [&](float* dst) {
@@ -803,28 +1004,84 @@ class WebGpuOps : public Ops {
     const int g = static_cast<int>(gain.size());
     if (g <= 0 || x.c % g != 0 || g > 1024) fail("layer_norm: shape mismatch");
     auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, x.c);
-    const int groups = checked(static_cast<long long>(x.n()) * (x.c / g));
-    const int lanes = g <= 64 ? 16 : g <= 128 ? 32 : 64, per_group = 256 / lanes;  // threads per group: see k_layer_norm
-    ctx_->run_groups("k_layer_norm", (groups + per_group - 1) / per_group, x.d(), vec(gain), vec(bias), out->d(), groups, g, eps,
-                     act_code(act), lanes);
+    const int n = x.n();
+    const int groups = checked(static_cast<long long>(n) * (x.c / g));
+    const int ep = make_ep(false, false, false, act);
+    const bool aligned4 = (g % 4 == 0) && (x.offset % 4 == 0) && (x.stride % 4 == 0);
+    if (g == 64 && ctx_->subgroups() && aligned4) {
+      ctx_->run_groups("k_ln_g64_sg_ep" + std::to_string(ep), (groups + 15) / 16, x.d(), vec(gain), vec(bias), out->d(), n,
+                       x.c / 4, x.offset / 4, x.stride / 4, eps);
+      return out;
+    }
+    if (ctx_->subgroups32() && aligned4) {
+      ctx_->run_groups("k_ln_sg_ep" + std::to_string(ep), (groups + 3) / 4, x.d(), vec(gain), vec(bias), out->d(), n, x.c / 4,
+                       g / 4, x.offset / 4, x.stride / 4, eps);
+      return out;
+    }
+    const int lanes = g <= 64 ? 16 : g <= 128 ? 32 : 64, per_group = 256 / lanes;
+    ctx_->run_groups("k_layer_norm", (groups + per_group - 1) / per_group, x.d(), vec(gain), vec(bias), out->d(), n, x.c, g,
+                     x.offset, x.stride, eps, act_code(act), lanes);
     return out;
+  }
+
+  TensorPtr layer_norm_rotary(const TensorPtr& xp, const Param& gain, const Param& bias, float eps,
+                              const std::vector<float>& cos, const std::vector<float>& sin, int heads) override {
+    const GpuTensor& x = dev(xp);
+    const int g = static_cast<int>(gain.size());
+    const int D = heads > 0 ? x.c / heads : 0;
+    if (g == 64 && D == 64 && ctx_->subgroups() && x.offset % 4 == 0 && x.stride % 4 == 0 &&
+        static_cast<int>(cos.size()) == x.n() * 32) {
+      auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, x.c);
+      const long long groups = (static_cast<long long>(x.n()) * heads + 15) / 16;
+      ctx_->run_groups("k_ln_rotary_g64_sg", groups, x.d(), vec(gain), vec(bias), table(cos), table(sin), out->d(), x.n(),
+                       heads, x.offset / 4, x.stride / 4, eps);
+      return out;
+    }
+    return rotary(layer_norm(xp, gain, bias, eps), cos, sin, heads);
+  }
+
+  TensorPtr concat_norm(const TensorPtr& ap, const TensorPtr& bp, const Param& gain, const Param& bias, float eps) override {
+    const int g = static_cast<int>(gain.size());
+    TensorPtr ac = contiguous(ap);
+    TensorPtr bc = contiguous(bp);
+    const GpuTensor &a = dev(ac), &b = dev(bc);
+    if (a.n() != b.n()) fail("concat_norm: shape mismatch");
+    if (ctx_->subgroups32() && g == b.c && g <= 1024 && a.c % 4 == 0 && b.c % 4 == 0) {
+      auto out = std::make_shared<GpuTensor>(ctx_, a.h, a.w, a.c + b.c);
+      ctx_->run_groups("k_concat_norm_sg", (a.n() + 3) / 4, a.d(), b.d(), vec(gain), vec(bias), out->d(), a.n(), a.c / 4,
+                       b.c / 4, eps);
+      return out;
+    }
+    return concat(ac, layer_norm(bc, gain, bias, eps));
   }
 
   TensorPtr gelu(const TensorPtr& xp) override { return unary(xp, kGelu); }
   TensorPtr relu(const TensorPtr& xp) override { return unary(xp, kRelu); }
 
   TensorPtr add(const TensorPtr& ap, const TensorPtr& bp) override {
-    const GpuTensor &a = dev(ap), &b = dev(bp);
+    TensorPtr ac = contiguous(ap), bc = contiguous(bp);
+    const GpuTensor &a = dev(ac), &b = dev(bc);
     if (a.size() != b.size()) fail("add: shape mismatch");
     auto out = std::make_shared<GpuTensor>(ctx_, a.h, a.w, a.c);
-    ctx_->run("k_add", checked(a.size()), a.d(), b.d(), out->d(), checked(a.size()));
+    const size_t n = a.size();
+    if (n % 4 == 0) {
+      ctx_->run("k_add_vec4", checked(n / 4), a.d(), b.d(), out->d(), checked(n / 4));
+    } else {
+      ctx_->run("k_add", checked(n), a.d(), b.d(), out->d(), checked(n));
+    }
     return out;
   }
 
   TensorPtr concat(const TensorPtr& ap, const TensorPtr& bp) override {
-    const GpuTensor &a = dev(ap), &b = dev(bp);
+    TensorPtr ac = contiguous(ap), bc = contiguous(bp);
+    const GpuTensor &a = dev(ac), &b = dev(bc);
     if (a.n() != b.n()) fail("concat: shape mismatch");
     auto out = std::make_shared<GpuTensor>(ctx_, a.h, a.w, a.c + b.c);
+    if (a.c % 4 == 0 && b.c % 4 == 0) {
+      const int ca4 = a.c / 4, cb4 = b.c / 4;
+      ctx_->run("k_concat_vec4", static_cast<long long>(a.n()) * (ca4 + cb4), a.d(), b.d(), out->d(), a.n(), ca4, cb4);
+      return out;
+    }
     ctx_->run("k_copy_channels", static_cast<long long>(a.n()) * a.c, a.d(), out->d(), a.n(), a.c, 0, a.c, 0, out->c);
     ctx_->run("k_copy_channels", static_cast<long long>(b.n()) * b.c, b.d(), out->d(), b.n(), b.c, 0, b.c, a.c, out->c);
     return out;
@@ -832,28 +1089,44 @@ class WebGpuOps : public Ops {
 
   TensorPtr slice(const TensorPtr& xp, int first, int count) override {
     const GpuTensor& x = dev(xp);
-    auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, count);
-    ctx_->run("k_copy_channels", static_cast<long long>(x.n()) * count, x.d(), out->d(), x.n(), x.c, first, count, 0, count);
-    return out;
+    if (first < 0 || count < 0 || first + count > x.c) fail("slice: out of range");
+    return std::make_shared<GpuTensor>(x, first, count);
   }
 
   TensorPtr pixel_unshuffle2(const TensorPtr& xp) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     auto out = std::make_shared<GpuTensor>(ctx_, x.h / 2, x.w / 2, x.c * 4);
-    ctx_->run("k_pixel_unshuffle2", checked(out->size()), x.d(), out->d(), x.h, x.w, x.c);
+    if (x.c % 4 == 0) {
+      ctx_->run("k_pixel_unshuffle2_vec4", static_cast<long long>(x.h / 2) * (x.w / 2) * (x.c / 4), x.d(), out->d(), x.h, x.w,
+                x.c / 4);
+    } else {
+      ctx_->run("k_pixel_unshuffle2", checked(out->size()), x.d(), out->d(), x.h, x.w, x.c);
+    }
     return out;
   }
 
   TensorPtr resize(const TensorPtr& xp, int out_h, int out_w) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     auto out = std::make_shared<GpuTensor>(ctx_, out_h, out_w, x.c);
-    ctx_->run("k_resize", checked(out->size()), x.d(), out->d(), x.h, x.w, x.c, out_h, out_w);
+    if (x.c % 4 == 0) {
+      ctx_->run("k_resize_vec4", static_cast<long long>(out_h) * out_w * (x.c / 4), x.d(), out->d(), x.h, x.w, x.c / 4, out_h,
+                out_w);
+    } else {
+      ctx_->run("k_resize", checked(out->size()), x.d(), out->d(), x.h, x.w, x.c, out_h, out_w);
+    }
     return out;
   }
 
   TensorPtr l2_normalize(const TensorPtr& xp) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, x.c);
+    if (x.c == 64 && ctx_->subgroups()) {
+      ctx_->run_groups("k_l2_norm_64_sg", (x.n() + 15) / 16, x.d(), out->d(), x.n());
+      return out;
+    }
     ctx_->run("k_l2_normalize", x.n(), x.d(), out->d(), x.n(), x.c);
     return out;
   }
@@ -863,59 +1136,99 @@ class WebGpuOps : public Ops {
     const int pairs = x.c / heads / 2;
     if (static_cast<int>(cos.size()) != x.n() * pairs) fail("rotary: shape mismatch");
     auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, x.c);
+    if (pairs % 2 == 0 && x.offset % 4 == 0 && x.stride % 4 == 0) {
+      const int pairs2 = pairs / 2;
+      ctx_->run("k_rotary_vec4", static_cast<long long>(x.n()) * heads * pairs2, x.d(), table(cos), table(sin), out->d(), x.n(),
+                heads, pairs2, x.offset / 4, x.stride / 4);
+      return out;
+    }
     ctx_->run("k_rotary", static_cast<long long>(x.n()) * heads * pairs, x.d(), table(cos), table(sin), out->d(), x.n(), heads,
-              pairs);
+              pairs, x.offset, x.stride);
     return out;
   }
 
   TensorPtr attention(const TensorPtr& qp, const TensorPtr& kp, const TensorPtr& vp, int heads) override {
-    const GpuTensor &q = dev(qp), &k = dev(kp), &v = dev(vp);
-    const int D = heads > 0 ? q.c / heads : 0;
-    if (D < 4 || D > 128 || D % 4 || q.c != heads * D || k.c != q.c || v.c != q.c || k.n() != v.n())
+    const GpuTensor &q0 = dev(qp), &k0 = dev(kp), &v0 = dev(vp);
+    const int D = heads > 0 ? q0.c / heads : 0;
+    if (D < 4 || D > 128 || D % 4 || q0.c != heads * D || k0.c != q0.c || v0.c != q0.c || k0.n() != v0.n())
       fail("attention: needs a multiple of 4 channels per head, at most 128");
-    auto out = std::make_shared<GpuTensor>(ctx_, q.h, q.w, q.c);
-    const int P = q.n(), S = k.n();
-    const long long groups = static_cast<long long>(heads) * ((P + 63) / 64);
-    // Tuned kernels for 64 channels per head (LightGlue, FlexGlue) and 96 (LighterGlue); any other size takes the
-    // generic one. JMT_WEBGPU_ATTN_ANY=1 forces the generic one (for comparisons).
+    auto out = std::make_shared<GpuTensor>(ctx_, q0.h, q0.w, q0.c);
+    const int P = q0.n(), S = k0.n();
     static const bool any_only = [] {
       const char* e = std::getenv("JMT_WEBGPU_ATTN_ANY");
       return e && *e == '1';
     }();
+
+    // Fast zero-transpose paths for D = 64.
+    if (D == 64 && !any_only) {
+      if (ctx_->fp16() && ctx_->subgroups()) {
+        TensorPtr q1 = aligned(qp, 8), k1 = aligned(kp, 8), v1 = aligned(vp, 8);
+        const GpuTensor &q = dev(q1), &k = dev(k1), &v = dev(v1);
+        const long long groups = static_cast<long long>(heads) * ((P + 63) / 64);
+        ctx_->run_groups("k_attnh_fast", groups, q.d(), k.d(), v.d(), out->d(), P, S, heads, q.offset / 8, q.stride / 8,
+                         k.offset / 8, k.stride / 8, v.offset / 8, v.stride / 8);
+        return out;
+      }
+      if (!ctx_->fp16() && ctx_->sgm_f32() && P >= 16 && S >= 64) {
+        const long long groups = static_cast<long long>(heads) * ((P + 15) / 16);
+        ctx_->run_groups("k_attn_sgm_f32", groups, q0.d(), k0.d(), v0.d(), out->d(), P, S, heads, q0.offset, q0.stride,
+                         k0.offset, k0.stride, v0.offset, v0.stride);
+        return out;
+      }
+    }
+
+    const long long groups = static_cast<long long>(heads) * ((P + 63) / 64);
     if ((D != 64 && D != 96) || any_only) {
+      TensorPtr q1 = aligned(qp, 4), k1 = aligned(kp, 4), v1 = aligned(vp, 4);
+      const GpuTensor &q = dev(q1), &k = dev(k1), &v = dev(v1);
       ctx_->run_groups("k_attn_any", groups, q.d(), k.d(), v.d(), out->d(), P, S, heads, D,
-                       1.0f / std::sqrt(static_cast<float>(D)));
+                       1.0f / std::sqrt(static_cast<float>(D)), q.offset / 4, q.stride / 4, k.offset / 4, k.stride / 4,
+                       v.offset / 4, v.stride / 4);
       return out;
     }
+
     const bool d96 = D == 96;
     if (ctx_->fp16()) {
-      // The values transposed and packed: 8 tokens of one channel per 16-byte load.
+      TensorPtr q1 = aligned(qp, 8), k1 = aligned(kp, 8);
+      const GpuTensor &q = dev(q1), &k = dev(k1);
       const int S8 = (S + 7) / 8;
       Buffer vt(ctx_, static_cast<size_t>(q.c) * S8 * 16);
-      ctx_->run("k_tokens_t", static_cast<long long>(q.c) * S8, v.d(), vt.view(), S, q.c, S8);
-      ctx_->run_groups(d96 ? "k_attnh96" : "k_attnh", groups, q.d(), k.d(), vt.view(), out->d(), P, S, heads);
+      ctx_->run("k_tokens_t", static_cast<long long>(q.c) * S8, v0.d(), vt.view(), S, q.c, S8, v0.offset, v0.stride);
+      ctx_->run_groups(d96 ? "k_attnh96" : "k_attnh", groups, q.d(), k.d(), vt.view(), out->d(), P, S, heads, q.offset / 8,
+                       q.stride / 8, k.offset / 8, k.stride / 8);
     } else {
-      // The values transposed: 4 tokens of one channel per load.
+      TensorPtr q1 = aligned(qp, 4), k1 = aligned(kp, 4);
+      const GpuTensor &q = dev(q1), &k = dev(k1);
       const int S4 = (S + 3) / 4;
       Buffer vt(ctx_, static_cast<size_t>(q.c) * S4 * 4 * sizeof(float));
-      ctx_->run("k_tokens_t4", static_cast<long long>(q.c) * S4, v.d(), vt.view(), S, q.c, S4);
-      ctx_->run_groups(d96 ? "k_attnd96" : "k_attnd", groups, q.d(), k.d(), vt.view(), out->d(), P, S, heads);
+      ctx_->run("k_tokens_t4", static_cast<long long>(q.c) * S4, v0.d(), vt.view(), S, q.c, S4, v0.offset, v0.stride);
+      ctx_->run_groups(d96 ? "k_attnd96" : "k_attnd", groups, q.d(), k.d(), vt.view(), out->d(), P, S, heads, q.offset / 4,
+                       q.stride / 4, k.offset / 4, k.stride / 4);
     }
     return out;
   }
 
   TensorPtr rotary_keypoints(const TensorPtr& xp, const TensorPtr& cosp, const TensorPtr& sinp, int heads) override {
-    const GpuTensor &x = dev(xp), &c = dev(cosp), &sn = dev(sinp);
+    TensorPtr cc = contiguous(cosp), sc = contiguous(sinp);
+    const GpuTensor &x = dev(xp), &c = dev(cc), &sn = dev(sc);
     const int pairs = x.c / heads / 2;
     if (c.n() != x.n() || c.c != pairs || sn.n() != x.n() || sn.c != pairs || c.half != x.half || sn.half != x.half)
       fail("rotary_keypoints: shape mismatch");
     auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->run("k_rotary_t", static_cast<long long>(x.n()) * heads * pairs, x.d(), c.d(), sn.d(), out->d(), x.n(), heads, pairs);
+    if (pairs % 2 == 0 && x.offset % 4 == 0 && x.stride % 4 == 0) {
+      const int pairs2 = pairs / 2;
+      ctx_->run("k_rotary_t_vec4", static_cast<long long>(x.n()) * heads * pairs2, x.d(), c.d(), sn.d(), out->d(), x.n(), heads,
+                pairs2, x.offset / 4, x.stride / 4);
+      return out;
+    }
+    ctx_->run("k_rotary_t", static_cast<long long>(x.n()) * heads * pairs, x.d(), c.d(), sn.d(), out->d(), x.n(), heads, pairs,
+              x.offset, x.stride);
     return out;
   }
 
   TensorPtr gather_rows(const TensorPtr& xp, const std::vector<int>& rows) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     const int count = static_cast<int>(rows.size());
     for (int r : rows)
       if (r < 0 || r >= x.n()) fail("gather_rows: index out of range");
@@ -923,39 +1236,69 @@ class WebGpuOps : public Ops {
     if (count == 0) return out;
     Buffer idx(ctx_, rows.size() * sizeof(int));
     idx.write(rows.data(), rows.size() * sizeof(int));
-    ctx_->run("k_gather_rows", static_cast<long long>(count) * x.c, x.d(), idx.view(), out->d(), x.c, count);
+    if (x.c % 4 == 0) {
+      ctx_->run("k_gather_rows_vec4", static_cast<long long>(count) * (x.c / 4), x.d(), idx.view(), out->d(), x.c / 4, count);
+    } else {
+      ctx_->run("k_gather_rows", static_cast<long long>(count) * x.c, x.d(), idx.view(), out->d(), x.c, count);
+    }
     return out;
   }
 
-  // The similarity is the read-out's product (float in both precisions); the rest is four small passes.
+  // Similarity is the read-out's product (float in both precisions); LSE/best passes pack all 4 outputs
+  // into one buffer so assignment finishes with a single mapAsync readback.
   void assignment(const TensorPtr& ap, const TensorPtr& bp, const TensorPtr& zap, const TensorPtr& zbp,
                   std::vector<int>* best0, std::vector<float>* max0, std::vector<int>* best1,
                   std::vector<float>* max1) override {
-    const GpuTensor &a = dev(ap), &b = dev(bp), &za = dev(zap), &zb = dev(zbp);
+    TensorPtr ac = contiguous(ap), bc = contiguous(bp), zac = contiguous(zap), zbc = contiguous(zbp);
+    const GpuTensor &a = dev(ac), &b = dev(bc), &za = dev(zac), &zb = dev(zbc);
     const int M = a.n(), N = b.n();
     if (a.c != b.c || za.n() != M || zb.n() != N || za.c != 1 || zb.c != 1) fail("assignment: shape mismatch");
     best0->assign(M, -1), max0->assign(M, -INFINITY), best1->assign(N, -1), max1->assign(N, -INFINITY);
     if (M == 0 || N == 0) return;
-    TensorPtr s = readout_logits(ap, bp, 1.0f / std::sqrt(static_cast<float>(a.c)));
+    TensorPtr s = readout_logits(ac, bc, 1.0f / std::sqrt(static_cast<float>(a.c)));
     auto f32 = [&](int n) { return std::make_shared<GpuTensor>(ctx_, 1, n, 1, true); };
-    auto row_lse = f32(M), col_lse = f32(N), arg0 = f32(M), val0 = f32(M), arg1 = f32(N), val1 = f32(N);
+    auto row_lse = f32(M), col_lse = f32(N), ls0 = f32(M), ls1 = f32(N);
+    auto packed = f32(2 * (M + N));
     const View sv = dev(s).d();
-    ctx_->run_groups("k_lse_rows", M, sv, row_lse->d(), M, N);
-    ctx_->run("k_lse_cols", N, sv, col_lse->d(), M, N);
-    ctx_->run_groups("k_best_rows", M, sv, row_lse->d(), col_lse->d(), za.d(), zb.d(), arg0->d(), val0->d(), M, N);
-    ctx_->run("k_best_cols", N, sv, row_lse->d(), col_lse->d(), za.d(), zb.d(), arg1->d(), val1->d(), M, N);
-    std::vector<float> idx0(M), idx1(N);
-    arg0->read(idx0.data()), val0->read(max0->data()), arg1->read(idx1.data()), val1->read(max1->data());
-    for (int i = 0; i < M; ++i) (*best0)[i] = static_cast<int>(idx0[i]);
-    for (int j = 0; j < N; ++j) (*best1)[j] = static_cast<int>(idx1[j]);
+    const int off_arg0 = 0, off_val0 = M, off_arg1 = 2 * M, off_val1 = 2 * M + N;
+    if (ctx_->subgroups32()) {
+      ctx_->run_groups("k_lse_rows_sg", (M + 3) / 4, sv, za.d(), row_lse->d(), ls0->d(), M, N);
+      ctx_->run_groups("k_lse_cols", (N + 31) / 32, sv, zb.d(), col_lse->d(), ls1->d(), M, N);
+      ctx_->run_groups("k_best_rows_sg", (M + 3) / 4, sv, row_lse->d(), col_lse->d(), ls0->d(), ls1->d(), packed->d(), M, N,
+                       off_arg0, off_val0);
+      ctx_->run_groups("k_best_cols", (N + 31) / 32, sv, row_lse->d(), col_lse->d(), ls0->d(), ls1->d(), packed->d(), M, N,
+                       off_arg1, off_val1);
+    } else {
+      ctx_->run_groups("k_lse_rows", M, sv, za.d(), row_lse->d(), ls0->d(), M, N);
+      ctx_->run_groups("k_lse_cols", (N + 31) / 32, sv, zb.d(), col_lse->d(), ls1->d(), M, N);
+      ctx_->run_groups("k_best_rows", M, sv, row_lse->d(), col_lse->d(), ls0->d(), ls1->d(), packed->d(), M, N, off_arg0,
+                       off_val0);
+      ctx_->run_groups("k_best_cols", (N + 31) / 32, sv, row_lse->d(), col_lse->d(), ls0->d(), ls1->d(), packed->d(), M, N,
+                       off_arg1, off_val1);
+    }
+    std::vector<float> host(static_cast<size_t>(2) * (M + N));
+    packed->read(host.data());
+    for (int i = 0; i < M; ++i) {
+      (*best0)[i] = static_cast<int>(host[off_arg0 + i]);
+      (*max0)[i] = host[off_val0 + i];
+    }
+    for (int j = 0; j < N; ++j) {
+      (*best1)[j] = static_cast<int>(host[off_arg1 + j]);
+      (*max1)[j] = host[off_val1 + j];
+    }
   }
 
   TensorPtr sample(const TensorPtr& xp, const float* pts, int n) override {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     Buffer p(ctx_, static_cast<size_t>(n) * 2 * sizeof(float));
     p.write(pts, static_cast<size_t>(n) * 2 * sizeof(float));
     auto out = std::make_shared<GpuTensor>(ctx_, 1, n, x.c);
-    ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), p.view(), out->d(), x.h, x.w, x.c, n);
+    if (x.c % 4 == 0) {
+      ctx_->run("k_sample_vec4", static_cast<long long>(n) * (x.c / 4), x.d(), p.view(), out->d(), x.h, x.w, x.c / 4, n);
+    } else {
+      ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), p.view(), out->d(), x.h, x.w, x.c, n);
+    }
     return out;
   }
 
@@ -990,7 +1333,7 @@ class WebGpuOps : public Ops {
   void readout_device(const TensorPtr& queryp, const TensorPtr& searchp, float temperature, TensorPtr* coarse,
                       TensorPtr* mass) override {
     const int N = queryp->n(), h = searchp->h, w = searchp->w;
-    if (h * w > kReadoutCells) {  // larger than k_readout holds: on the host
+    if (!ctx_->subgroups32() && h * w > kReadoutCells) {  // larger than fallback k_readout holds: on the host
       std::vector<float> c, m;
       readout(queryp, searchp, temperature, &c, &m);
       *coarse = upload_f32(c.data(), N, 2), *mass = upload_f32(m.data(), N, 1);
@@ -998,16 +1341,25 @@ class WebGpuOps : public Ops {
     }
     TensorPtr logits = readout_logits(queryp, searchp, temperature);
     auto c = std::make_shared<GpuTensor>(ctx_, 1, N, 2, true), m = std::make_shared<GpuTensor>(ctx_, 1, N, 1, true);
-    ctx_->run_groups("k_readout", N, dev(logits).d(), c->d(), m->d(), N, h, w);
+    if (ctx_->subgroups32()) {
+      ctx_->run_groups("k_readout_sg", (N + 3) / 4, dev(logits).d(), c->d(), m->d(), N, h, w);
+    } else {
+      ctx_->run_groups("k_readout", N, dev(logits).d(), c->d(), m->d(), N, h, w);
+    }
     *coarse = c, *mass = m;
   }
 
   TensorPtr sample_at(const TensorPtr& xp, const TensorPtr& ptsp) override {
-    const GpuTensor &x = dev(xp), &pts = dev(ptsp);
+    TensorPtr xc = contiguous(xp), pc = contiguous(ptsp);
+    const GpuTensor &x = dev(xc), &pts = dev(pc);
     if (pts.half || pts.c != 2) fail("sample_at: points must be a float tensor of pairs");
     const int n = pts.n();
     auto out = std::make_shared<GpuTensor>(ctx_, 1, n, x.c);
-    ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), pts.d(), out->d(), x.h, x.w, x.c, n);
+    if (x.c % 4 == 0) {
+      ctx_->run("k_sample_vec4", static_cast<long long>(n) * (x.c / 4), x.d(), pts.d(), out->d(), x.h, x.w, x.c / 4, n);
+    } else {
+      ctx_->run("k_sample", static_cast<long long>(n) * x.c, x.d(), pts.d(), out->d(), x.h, x.w, x.c, n);
+    }
     return out;
   }
 
@@ -1016,11 +1368,41 @@ class WebGpuOps : public Ops {
   void finish() override { ctx_->sync(); }
 
  private:
-  enum : int { kAsStored = -2, kPatchOrder = -3, kTaps = -4, kVector = -1, kTable = -5 };  // weight arrangements
+  enum : int {
+    kVector = -1,
+    kAsStored = -2,
+    kPatchOrder = -3,
+    kTaps = -4,
+    kTable = -5,
+    kTransposed = -6,
+    kPatchTransposed = -7,
+  };
+
+  TensorPtr contiguous(const TensorPtr& tp) {
+    const GpuTensor& t = dev(tp);
+    if (t.is_contiguous()) return tp;
+    auto out = std::make_shared<GpuTensor>(ctx_, t.h, t.w, t.c, !t.half && ctx_->fp16());
+    ctx_->run("k_copy_channels", static_cast<long long>(t.n()) * t.c, t.d(), out->d(), t.n(), t.stride, t.offset, t.c, 0, t.c);
+    return out;
+  }
+
+  TensorPtr aligned(const TensorPtr& tp, int align) {
+    const GpuTensor& t = dev(tp);
+    if (t.offset % align == 0 && t.stride % align == 0) return tp;
+    return contiguous(tp);
+  }
 
   // A weight matrix as it is stored, (out, in), in the storage type.
   View stored(const Param& p) {
     return ctx_->param(p.data, kAsStored, p.size(), false, [&](float* dst) { std::memcpy(dst, p.data, p.size() * sizeof(float)); });
+  }
+  // A weight matrix transposed from (out, in) to (in, out) for coalesced outer-product GEMM.
+  View transposed(const Param& p) {
+    const int out_c = p.shape[0], in_c = p.shape[1];
+    return ctx_->param(p.data, kTransposed, p.size(), false, [&](float* dst) {
+      for (int o = 0; o < out_c; ++o)
+        for (int i = 0; i < in_c; ++i) dst[static_cast<size_t>(i) * out_c + o] = p.data[static_cast<size_t>(o) * in_c + i];
+    });
   }
   // A vector parameter (bias, gain) in the storage type.
   View vec(const Param& p) {
@@ -1035,45 +1417,72 @@ class WebGpuOps : public Ops {
 
   TensorPtr upload_f32(const float* data, int n, int c) {
     auto out = std::make_shared<GpuTensor>(ctx_, 1, n, c, true);
-    out->buf.write(data, static_cast<size_t>(n) * c * sizeof(float));
+    out->buf->write(data, static_cast<size_t>(n) * c * sizeof(float));
     return out;
   }
 
-  // out (h * w, out_c) = act(scale * x (h * w, in_c) W^T + bias) + residual, with W (out_c, in_c).
-  TensorPtr mm(View x, int h, int w, int in_c, View weights, const Param* bias, int out_c, Act act, const TensorPtr& residual,
-               float scale, bool f32) {
+  // Fallback direct GEMM: out (h * w, out_c) = act(scale * x (h * w, in_c) W^T + bias) + residual, with W (out_c, in_c).
+  TensorPtr mm_direct(View x, int h, int w, int in_c, View weights, const Param* bias, int out_c, Act act,
+                      const TensorPtr& residual, float scale, bool f32) {
     auto out = std::make_shared<GpuTensor>(ctx_, h, w, out_c, f32);
-    const int n = h * w, flags = (bias ? 1 : 0) | (residual ? 2 : 0);
+    const int n = h * w;
     const int R = mm_rows_, C = mm_cols_;
     const long long groups = static_cast<long long>((out_c + 16 * C - 1) / (16 * C)) * ((n + 16 * R - 1) / (16 * R));
-    // Half arithmetic only for outputs in the storage type: the read-out's float logits lose too much in it
-    // (mass error 2e-6 -> 3e-3 in ops_test).
-    const char* kernel = in_c % 8 == 0 && ctx_->fp16() && !f32 ? "k_mmh" : in_c % 4 == 0 ? "k_mmd" : "k_mm";
+    // Half arithmetic only for outputs in the storage type: the read-out's float logits lose too much in it.
+    const bool use_mmh = in_c % 8 == 0 && ctx_->fp16() && !f32;
+    const bool use_mmd = !use_mmh && in_c % 4 == 0;
+    const char* kernel = use_mmh ? "k_mmh" : use_mmd ? "k_mmd" : "k_mm";
     std::string name = std::string(kernel) + "_r" + std::to_string(R) + "c" + std::to_string(C);
-    if (f32 && ctx_->fp16()) name += "_f32";
-    ctx_->run_groups(name, groups, x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights, out->d(), n,
-                     in_c, out_c, flags, act_code(act), scale);
+    if (use_mmh || use_mmd) {
+      const int ep = make_ep(bias != nullptr, residual != nullptr, scale != 1.0f, act);
+      name += "_ep" + std::to_string(ep);
+      if (f32 && ctx_->fp16()) name += "_f32";
+      ctx_->run_groups(name, groups, x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights, out->d(), n,
+                       in_c, out_c, scale);
+    } else {
+      const int flags = (bias ? 1 : 0) | (residual ? 2 : 0);
+      if (f32 && ctx_->fp16()) name += "_f32";
+      ctx_->run_groups(name, groups, x, weights, bias ? vec(*bias) : weights, residual ? dev(residual).d() : weights, out->d(), n,
+                       in_c, out_c, flags, act_code(act), scale);
+    }
     return out;
   }
 
   // Logits of the read-out, float (N, P) = temperature * query search^T: the search tokens (P, d) are the
   // weight matrix of a product.
   TensorPtr readout_logits(const TensorPtr& queryp, const TensorPtr& searchp, float temperature) {
-    const GpuTensor &query = dev(queryp), &search = dev(searchp);
+    TensorPtr qc = contiguous(queryp), sc = contiguous(searchp);
+    const GpuTensor &query = dev(qc), &search = dev(sc);
     if (query.c != search.c) fail("readout: shape mismatch");
-    return mm(query.d(), 1, query.n(), query.c, search.d(), nullptr, search.n(), Act::None, nullptr, temperature, true);
+    const int n = query.n(), out_c = search.n(), in_c = query.c;
+    if (!mm_override_ && !ctx_->fp16() && ctx_->sgm_f32() && in_c % 16 == 0 && n >= 8 && out_c >= 8) {
+      auto out = std::make_shared<GpuTensor>(ctx_, 1, n, out_c, true);
+      const int ep = make_ep(false, false, temperature != 1.0f, Act::None);
+      const long long groups = static_cast<long long>((out_c + 63) / 64) * ((n + 63) / 64);
+      ctx_->run_groups("k_mm_sgm_f32_ep" + std::to_string(ep), groups, query.d(), search.d(), search.d(), search.d(), out->d(),
+                       n, in_c, out_c, temperature);
+      return out;
+    }
+    return mm_direct(query.d(), 1, n, in_c, search.d(), nullptr, out_c, Act::None, nullptr, temperature, true);
   }
 
   TensorPtr unary(const TensorPtr& xp, int op) {
-    const GpuTensor& x = dev(xp);
+    TensorPtr xc = contiguous(xp);
+    const GpuTensor& x = dev(xc);
     auto out = std::make_shared<GpuTensor>(ctx_, x.h, x.w, x.c);
-    ctx_->run("k_unary", checked(x.size()), x.d(), out->d(), checked(x.size()), op);
+    const size_t n = x.size();
+    if (n % 4 == 0) {
+      ctx_->run("k_unary_vec4", checked(n / 4), x.d(), out->d(), checked(n / 4), op);
+    } else {
+      ctx_->run("k_unary", checked(n), x.d(), out->d(), checked(n), op);
+    }
     return out;
   }
 
   ContextPtr ctx_;
   [[maybe_unused]] int threads_ = 1;  // host read-out workers (one in the browser)
-  int mm_rows_ = 4, mm_cols_ = 4;  // per thread of the products; JMT_WEBGPU_MM=r{R}c{C} for tuning
+  int mm_rows_ = 4, mm_cols_ = 4;     // per thread of direct fallback products; JMT_WEBGPU_MM=r{R}c{C} for tuning
+  bool mm_override_ = false;
 };
 
 }  // namespace

@@ -11,7 +11,7 @@ RTX 2070 (CUDA FP16, 6 to 11 ms adaptive), 2048 keypoints per image. Its weights
 
 LighterGlue (M10), XFeat's smaller LightGlue (6 layers, width 96, one head; verlab/accelerated_features,
 Apache-2.0): `jmt match --model lightglue-xfeat` on just-keypoints' `xfeat` keypoints and 64-dim descriptors, on the
-CPU, Metal, WebGPU and CUDA backends, with the original's matches; 12 ms per pair on the M5 Pro (Metal FP32, 5 ms
+CPU, Metal, WebGPU and CUDA backends, with the original's matches; 11 ms per pair on the M5 Pro (Metal FP32, 4 ms
 FP16), 9 ms on the RTX 2070 (CUDA FP32, 5 ms FP16), 2048 keypoints per image. Its weights (4.5 MB, `weights/lightglue-xfeat.jmtw`, with `weights/LICENSE-XFEAT`) are committed, so
 `-DJMT_EMBED_WEIGHTS=ON -DJMT_EMBED_MODELS=lightglue-xfeat` builds them in without PyTorch; the fetch script gets
 the original `xfeat-lighterglue.pt` to check them against.
@@ -34,7 +34,7 @@ PyTorch on the same GPU:
 
 | | jmt FP32 | pairs/s | PyTorch FP32 | pairs/s | jmt FP16 | pairs/s | PyTorch FP16 | pairs/s | describe per image, jmt FP32 / FP16 | images/s |
 |---|---|---|---|---|---|---|---|---|---|---|
-| M5 Pro, Metal | 0.30 s | 3.3 | 0.38 s | 2.6 | 0.079 s | 13 | 0.16 s | 6.2 | 29 / 10 ms | 34 / 100 |
+| M5 Pro, Metal | 0.28 s | 3.6 | 0.38 s | 2.6 | 0.075 s | 13 | 0.16 s | 6.2 | 27 / 9 ms | 37 / 111 |
 | RTX 2070 Max-Q laptop, CUDA | 0.34 s | 2.9 | 0.63 s | 1.6 | 0.13 s | 7.5 | 0.21 s | 4.8 | 36 / 14 ms | 28 / 71 |
 
 WebGPU (Dawn natively, Chrome in the browser) on the M5 Pro: see PLAN.md, M6. Covisibility levels 1 and 2
