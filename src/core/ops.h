@@ -4,6 +4,7 @@
 // A list of N vectors is a 1 x N x c tensor. Weights are passed as they are stored in the weights file.
 #pragma once
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -91,6 +92,13 @@ class Ops {
   virtual void readout(const TensorPtr& query, const TensorPtr& search, float temperature, std::vector<float>* coarse,
                        std::vector<float>* mass) = 0;
 
+  // FlexGlue sparse assignment. Each row joins a point in one image and its corresponding point in
+  // the other image, in the same coordinate order in both arrays. Find both directions' nearest rows
+  // by squared L2 distance. Ties go to the lower index, and a row with no finite distance gets -1.
+  using PointPair = std::array<float, 4>;
+  virtual void sparse_nearest(const std::vector<PointPair>& a, const std::vector<PointPair>& b,
+                              std::vector<int>& best0, std::vector<int>& best1);
+
   // ---- Fused forms. A backend may override them to save passes over memory; the defaults compose the
   // operations above, so the result is the same.
 
@@ -135,6 +143,11 @@ class Ops {
                               TensorPtr* /*coarse*/, TensorPtr* /*mass*/) {}
   // As sample, with the points taken from a tensor (1 x n x 2) made by readout_device.
   virtual TensorPtr sample_at(const TensorPtr& /*x*/, const TensorPtr& /*pts*/) { return nullptr; }
+  // Optionally refine FlexGlue's coarse positions using 17 offset bins per axis (18 logits per axis,
+  // with the last logit ignored). Returns float32 rows of (x, y, mass, matchability logit).
+  virtual TensorPtr refine_correspondence(const TensorPtr& /*coarse*/, const TensorPtr& /*mass*/,
+                                          const TensorPtr& /*logits*/, const TensorPtr& /*matchability*/,
+                                          int /*h*/, int /*w*/) { return nullptr; }
 
   // Device buffers created so far (0 when the backend does not count them). Tests use it to check that a
   // second pair of the same size allocates nothing.

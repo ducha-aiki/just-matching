@@ -98,6 +98,29 @@ int main(int argc, char** argv) {
     if (!gpu) throw std::runtime_error("this build has no " + backend + " backend");
     std::unique_ptr<jmt::Ops> cpu = jmt::make_cpu_ops(0);
     Random rnd;
+    if (kind == "cuda") {
+      using PointPair = jmt::Ops::PointPair;
+      std::vector<PointPair> a(1035), b(541);
+      for (auto& p : a)
+        for (float& v : p) v = 768 * rnd.next();
+      for (auto& p : b)
+        for (float& v : p) v = 768 * rnd.next();
+      // The equal minima land in different CUDA tiles, and the unmatched
+      // rows must keep their sentinel indices in both directions.
+      a[1024] = a[512] = b[512] = b[0] = a[0];
+      a[1][0] = NAN;
+      b[1][0] = INFINITY;
+      for (bool empty : {false, true}) {
+        const std::vector<PointPair> no_points;
+        const auto& rhs = empty ? no_points : b;
+        std::vector<int> want0, want1, got0, got1;
+        cpu->sparse_nearest(a, rhs, want0, want1);
+        gpu->sparse_nearest(a, rhs, got0, got1);
+        const bool ok = got0 == want0 && got1 == want1;
+        std::printf("sparse nearest (%s): %s\n", empty ? "empty" : "asymmetric with ties", ok ? "ok" : "FAIL");
+        g_failed += !ok;
+      }
+    }
     // The same tensor on both backends.
     auto both = [&](int h, int w, int c, float scale) {
       std::vector<float> v = rnd.values(static_cast<size_t>(h) * w * c, scale);
@@ -184,7 +207,8 @@ int main(int argc, char** argv) {
       std::vector<float> cs = rnd.values(static_cast<size_t>(n) * pairs, 1.0f), sn = rnd.values(cs.size(), 1.0f);
       check("rotary", cpu->rotary(a, cs, sn, heads), gpu->rotary(b, cs, sn, heads));
     }
-    for (auto ps : {std::make_pair(1, 1), std::make_pair(37, 53), std::make_pair(200, 131), std::make_pair(1024, 1024)}) {
+    for (auto ps : {std::make_pair(1, 1), std::make_pair(37, 53), std::make_pair(200, 131), std::make_pair(1024, 1024),
+                    std::make_pair(1025, 1035)}) {
       const int heads = 8;
       auto [qa, qb] = both(1, ps.first, heads * 64, 3.0f);
       auto [ka, kb] = both(1, ps.second, heads * 64, 3.0f);
@@ -215,6 +239,30 @@ int main(int argc, char** argv) {
         check_vec("readout_device mass" + tag, m0, values(mt));
         check("sample_at" + tag, cpu->sample(sa, c0.data(), N), gpu->sample_at(sb, ct));
       }
+    }
+    if (kind == "cuda" && gpu->has_device_readout()) {
+      // Equal logits force the top-512 cutoff, including ties in the last histogram bin.
+      const int n = 3, d = 64, h = 20, w = 32;
+      auto [qa, qb] = both(1, n, d, 0.0f);
+      auto [sa, sb] = both(h, w, d, 0.0f);
+      std::vector<float> coarse, mass;
+      cpu->readout(qa, sa, 30.0f, &coarse, &mass);
+      jmt::TensorPtr ct, mt;
+      gpu->readout_device(qb, sb, 30.0f, &ct, &mt);
+      check_vec("readout_device tied coarse", coarse, values(ct));
+      check_vec("readout_device tied mass", mass, values(mt));
+
+      // Concentrate the offsets at opposite ends of the two axes. The last logit of each axis is ignored.
+      std::vector<float> logits(n * 36, -100.0f), matchability{1.0f, -0.5f, 0.0f}, expected;
+      for (int i = 0; i < n; ++i) {
+        logits[i * 36] = logits[i * 36 + 34] = 0.0f;
+        logits[i * 36 + 17] = logits[i * 36 + 35] = 100.0f;
+        expected.insert(expected.end(), {coarse[2 * i] - 2.0f / w, coarse[2 * i + 1] + 2.0f / h, mass[i], matchability[i]});
+      }
+      auto offsets = gpu->upload(logits.data(), 1, n, 36);
+      auto match_logits = gpu->upload(matchability.data(), 1, n, 1);
+      check_vec("refine_correspondence", expected,
+                values(gpu->refine_correspondence(ct, mt, offsets, match_logits, h, w)));
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

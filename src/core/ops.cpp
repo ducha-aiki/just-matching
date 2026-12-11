@@ -46,4 +46,29 @@ void Ops::assignment(const TensorPtr& a, const TensorPtr& b, const TensorPtr& za
                   [](int n, const std::function<void(int, int)>& fn) { if (n > 0) fn(0, n); }, best0, max0, best1, max1);
 }
 
+void Ops::sparse_nearest(const std::vector<PointPair>& a, const std::vector<PointPair>& b,
+                         std::vector<int>& best0, std::vector<int>& best1) {
+  best0.assign(a.size(), -1);
+  best1.assign(b.size(), -1);
+  // Contiguous coordinates let the compiler vectorize the distance loop over b.
+  std::vector<float> bx(b.size()), by(b.size()), bu(b.size()), bv(b.size());
+  for (size_t j = 0; j < b.size(); ++j) {
+    bx[j] = b[j][0], by[j] = b[j][1], bu[j] = b[j][2], bv[j] = b[j][3];
+  }
+  std::vector<float> row(b.size()), col_min(b.size(), INFINITY);
+  for (size_t i = 0; i < a.size(); ++i) {
+    const auto [x, y, u, v] = a[i];
+    for (size_t j = 0; j < b.size(); ++j) {
+      const float dx = x - bx[j], dy = y - by[j], du = u - bu[j], dv = v - bv[j];
+      row[j] = dx * dx + dy * dy + du * du + dv * dv;
+    }
+    float row_min = INFINITY;
+    for (size_t j = 0; j < b.size(); ++j) {
+      const float d = row[j];
+      if (d < row_min) row_min = d, best0[i] = static_cast<int>(j);
+      if (d < col_min[j]) col_min[j] = d, best1[j] = static_cast<int>(i);
+    }
+  }
+}
+
 }  // namespace jmt

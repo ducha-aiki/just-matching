@@ -142,6 +142,12 @@ typedef struct {
 int jmt_match_batch(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs, const jmt_match_options* options,
                     jmt_matches* matches);
 
+/* As jmt_match_batch, but skips FlexGlue's correspondence head on pairs rejected by min_covisibility.
+   Those pairs have no matches, NaN predicted points and zero confidences. Accepted pairs and LightGlue
+   retain their usual results. This may wait for a covisibility score before queuing the head. */
+int jmt_match_batch_skip_rejected_heads(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs,
+                                        const jmt_match_options* options, jmt_matches* matches);
+
 /* ---- Covisibility: which pairs are worth matching, from the features alone. */
 
 /* Score of a pair at a level of cost:

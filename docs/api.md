@@ -16,6 +16,7 @@ for the last failure on the calling thread comes from `jmt_last_error()`.
 | `void jmt_match_options_default(jmt_match_options*)` | fills match options with the defaults |
 | `int jmt_match(ctx, a, xy_a, n_a, b, xy_b, n_b, options, jmt_matches*)` | matches the keypoints of two described images; 0 on success |
 | `int jmt_match_batch(ctx, const jmt_pair*, n_pairs, options, jmt_matches*)` | matches many pairs, the same results as one `jmt_match` each; 0 on success |
+| `int jmt_match_batch_skip_rejected_heads(ctx, const jmt_pair*, n_pairs, options, jmt_matches*)` | as `jmt_match_batch`, skipping correspondence heads for FlexGlue pairs below `min_covisibility` |
 | `int jmt_covisibility(ctx, a, b, level, float* score)` | FlexGlue: the score of one pair at level 1 or 2; 0 on success |
 | `void jmt_shortlist_options_default(jmt_shortlist_options*)` | fills shortlist options with the defaults |
 | `int jmt_shortlist(ctx, const jmt_features* const* images, n, options, jmt_pair_list*)` | FlexGlue: the pairs of n images worth matching, best first; 0 on success |
@@ -89,6 +90,11 @@ unmatched keypoint; `conf_a` and `conf_b` hold each keypoint's matchability, in 
 
 One pair of a batch: the arguments of `jmt_match`, `a`, `xy_a`, `n_a`, `b`, `xy_b`, `n_b`. `jmt_match_batch`
 writes the result of `pairs[i]` to `matches[i]`; on failure no result is valid.
+
+When only sparse matches are needed, Python callers can pass `skip_rejected_heads=True` to either
+`match` or `match_batch`. The C equivalent is `jmt_match_batch_skip_rejected_heads`. For rejected
+FlexGlue pairs, the correspondence head is skipped and the result contains NaN predicted positions
+and zero confidences. The covisibility score, stop layer and match indices are the same as usual.
 
 ## `jmt_shortlist_options` and `jmt_pair_list`
 

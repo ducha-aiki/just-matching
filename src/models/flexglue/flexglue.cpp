@@ -243,8 +243,9 @@ FlexGlue::HeadWork FlexGlue::head_tail(Ops& ops, int layer, int n, const TensorP
   HeadWork work;
   work.n = n, work.h = search->h, work.w = search->w, work.layer = layer;
   const float temperature = w_.get(p + ".temperature").data[0];
+  const bool device_readout = ops.has_device_readout();
   TensorPtr f_match;
-  if (ops.has_device_readout()) {
+  if (device_readout) {
     ops.readout_device(query, search, temperature, &work.coarse_t, &work.mass_t);
     f_match = ops.sample_at(src_j, work.coarse_t);
   } else {
@@ -257,17 +258,37 @@ FlexGlue::HeadWork FlexGlue::head_tail(Ops& ops, int layer, int n, const TensorP
   // Sub-cell offset: a distribution over 17 bin edges spanning +-1 cell per axis; the 18th output is unused.
   TensorPtr x = ops.concat(mlp3(ops, p + ".offset_head.query_encoder", f_query),
                            mlp3(ops, p + ".offset_head.match_encoder", f_match));
-  work.logits = mlp3(ops, p + ".offset_head.head", x);  // (n, 2 * 18)
-  if (layer > 0) work.matchability = lin(ops, p + ".matchability", f_query);
+  TensorPtr logits = mlp3(ops, p + ".offset_head.head", x);  // (n, 2 * 18)
+  TensorPtr matchability = layer > 0 ? lin(ops, p + ".matchability", f_query) : nullptr;
+  if (device_readout) {
+    work.refined_t = ops.refine_correspondence(work.coarse_t, work.mass_t, logits, matchability, work.h, work.w);
+  }
+  if (work.refined_t) {
+    work.coarse_t.reset();
+    work.mass_t.reset();
+  } else {
+    work.logits = std::move(logits);
+    work.matchability = std::move(matchability);
+  }
   return work;
 }
 
 // Reads the head's results back -> predicted points in image j in [-1, 1] and their confidence.
 void FlexGlue::head_read(HeadWork& work, std::vector<float>* refined, std::vector<float>* confidence) const {
   const int n = work.n, h = work.h, w = work.w;
-  refined->assign(static_cast<size_t>(n) * 2, 0.0f);
-  confidence->assign(n, 0.0f);
+  refined->resize(static_cast<size_t>(n) * 2);
+  confidence->resize(n);
   if (n == 0) return;
+  if (work.refined_t) {
+    const std::vector<float> values = read(work.refined_t);
+    for (int i = 0; i < n; ++i) {
+      (*refined)[2 * i] = values[4 * i];
+      (*refined)[2 * i + 1] = values[4 * i + 1];
+      const float m = work.layer > 0 ? 1.0f / (1.0f + std::exp(-values[4 * i + 3])) : 1.0f;
+      (*confidence)[i] = m * values[4 * i + 2];
+    }
+    return;
+  }
   if (work.coarse.empty()) work.coarse = read(work.coarse_t), work.mass = read(work.mass_t);
   const std::vector<float>&coarse = work.coarse, &mass = work.mass;
   std::vector<float> logits = read(work.logits), matchability;
@@ -303,6 +324,7 @@ struct FlexGlue::Pair {
   float covisibility = -1;
   TensorPtr covis_logits[2];
   HeadWork head[2];
+  bool head_skipped = false;
 };
 
 std::shared_ptr<FlexGlue::Pair> FlexGlue::match_queue(Ops& ops, const TensorPtr& f0, const float* xy0, int n0, float w0,
@@ -315,6 +337,13 @@ std::shared_ptr<FlexGlue::Pair> FlexGlue::match_queue(Ops& ops, const TensorPtr&
   p.layer = t.layer, p.covisibility = t.covisibility;
   p.covis_logits[0] = t.covis_logits[0], p.covis_logits[1] = t.covis_logits[1];
   p.n[0] = n0, p.n[1] = n1;
+  if (o.skip_rejected_heads && o.min_covisibility > 0) {
+    if (p.covisibility < 0) p.covisibility = covisibility_read(p.covis_logits);
+    if (p.covisibility < o.min_covisibility) {
+      p.head_skipped = true;
+      return pair;
+    }
+  }
   p.size[0][0] = w0, p.size[0][1] = h0, p.size[1][0] = w1, p.size[1][1] = h1;
   p.resized[0][0] = 8.0f * f0->w, p.resized[0][1] = 8.0f * f0->h, p.resized[1][0] = 8.0f * f1->w, p.resized[1][1] = 8.0f * f1->h;
   p.xy[0].assign(xy0, xy0 + static_cast<size_t>(n0) * 2), p.xy[1].assign(xy1, xy1 + static_cast<size_t>(n1) * 2);
@@ -328,13 +357,22 @@ std::shared_ptr<FlexGlue::Pair> FlexGlue::match_queue(Ops& ops, const TensorPtr&
   return pair;
 }
 
-void FlexGlue::match_read(Pair& p, MatchResult* out) const {
+void FlexGlue::match_read(Ops& ops, Pair& p, MatchResult* out) const {
   const MatchOptions& o = p.options;
   const int n0 = p.n[0], n1 = p.n[1];
   const int* n = p.n;
   if (p.covisibility < 0) p.covisibility = covisibility_read(p.covis_logits);
   out->covisibility = p.covisibility;
   out->stop_layer = p.layer;
+  out->matches0.assign(n0, -1);
+  out->scores0.assign(n0, 0.0f);
+  if (p.head_skipped) {
+    out->p2d0_i1.assign(static_cast<size_t>(n0) * 2, NAN);
+    out->p2d1_i0.assign(static_cast<size_t>(n1) * 2, NAN);
+    out->confidence0.assign(n0, 0.0f);
+    out->confidence1.assign(n1, 0.0f);
+    return;
+  }
   std::vector<float>* pred[2] = {&out->p2d0_i1, &out->p2d1_i0};
   std::vector<float>* conf[2] = {&out->confidence0, &out->confidence1};
   // k: keypoints, q: predicted points (q[0] lives in image 1), both in pixels of the network input.
@@ -357,40 +395,21 @@ void FlexGlue::match_read(Pair& p, MatchResult* out) const {
         if (!(k[i][2 * a + c] > 0 && k[i][2 * a + c] < p.resized[i][c])) valid[i][a] = 0;
         if (!(q[i][2 * a + c] > 0 && q[i][2 * a + c] < p.resized[j][c])) valid[i][a] = 0;
       }
-    if (p.covisibility < o.min_covisibility) valid[i].assign(n[i], 0);
   }
+  // Keep the predicted points and confidences available even when a pair has no sparse matches.
+  if (p.covisibility < o.min_covisibility || n0 == 0 || n1 == 0) return;
+
   // Mutual nearest neighbours on the sum of the two squared transfer errors:
   // |prediction of a in image 1 - b|^2 + |a - prediction of b in image 0|^2.
-  // SoA arrays for image 1 allow auto-vectorization of the inner loop over b.
-  std::vector<float> k1x(n1), k1y(n1), q1x(n1), q1y(n1);
-  for (int b = 0; b < n1; ++b) {
-    k1x[b] = k[1][2 * b];
-    k1y[b] = k[1][2 * b + 1];
-    q1x[b] = q[1][2 * b];
-    q1y[b] = q[1][2 * b + 1];
-  }
-  std::vector<int> best0(n0, -1), best1(n1, -1);
-  std::vector<float> d1(n1, INFINITY);
-  std::vector<float> row_d(n1);
+  std::vector<Ops::PointPair> pairs0(n0), pairs1(n1);
   for (int a = 0; a < n0; ++a) {
-    const float q0x = q[0][2 * a], q0y = q[0][2 * a + 1];
-    const float k0x = k[0][2 * a], k0y = k[0][2 * a + 1];
-    for (int b = 0; b < n1; ++b) {
-      const float dx = q0x - k1x[b], dy = q0y - k1y[b];
-      const float ex = k0x - q1x[b], ey = k0y - q1y[b];
-      row_d[b] = dx * dx + dy * dy + ex * ex + ey * ey;
-    }
-    float best = INFINITY;
-    int arg = -1;
-    for (int b = 0; b < n1; ++b) {
-      const float d = row_d[b];
-      if (d < best) best = d, arg = b;
-      if (d < d1[b]) d1[b] = d, best1[b] = a;
-    }
-    best0[a] = arg;
+    pairs0[a] = {q[0][2 * a], q[0][2 * a + 1], k[0][2 * a], k[0][2 * a + 1]};
   }
-  out->matches0.assign(n0, -1);
-  out->scores0.assign(n0, 0.0f);
+  for (int b = 0; b < n1; ++b) {
+    pairs1[b] = {k[1][2 * b], k[1][2 * b + 1], q[1][2 * b], q[1][2 * b + 1]};
+  }
+  std::vector<int> best0, best1;
+  ops.sparse_nearest(pairs0, pairs1, best0, best1);
   for (int a = 0; a < n0; ++a) {
     const int b = best0[a];
     if (b < 0 || best1[b] != a || !valid[0][a] || !valid[1][b]) continue;
@@ -407,7 +426,7 @@ void FlexGlue::match_read(Pair& p, MatchResult* out) const {
 void FlexGlue::match(Ops& ops, const TensorPtr& f0, const float* xy0, int n0, float w0, float h0, const TensorPtr& f1,
                      const float* xy1, int n1, float w1, float h1, const MatchOptions& o, MatchResult* out,
                      const Trace& trace) const {
-  match_read(*match_queue(ops, f0, xy0, n0, w0, h0, f1, xy1, n1, w1, h1, o, trace), out);
+  match_read(ops, *match_queue(ops, f0, xy0, n0, w0, h0, f1, xy1, n1, w1, h1, o, trace), out);
 }
 
 // ---------------------------------------------------------------- covisibility, levels 1 and 2

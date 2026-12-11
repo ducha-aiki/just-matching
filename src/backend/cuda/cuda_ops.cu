@@ -106,11 +106,6 @@ __device__ __forceinline__ float warp_sum(float v) {
   for (int s = 16; s > 0; s >>= 1) v += __shfl_xor_sync(0xffffffffu, v, s);
   return v;
 }
-__device__ __forceinline__ int warp_sum(int v) {
-  #pragma unroll
-  for (int s = 16; s > 0; s >>= 1) v += __shfl_xor_sync(0xffffffffu, v, s);
-  return v;
-}
 __device__ __forceinline__ float warp_max(float v) {
   #pragma unroll
   for (int s = 16; s > 0; s >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, s));
@@ -1068,7 +1063,20 @@ k_gemm_split(const float* __restrict__ x, const void* __restrict__ w_raw, long l
     }
   }
 }
-template <typename T, int W, int MINB, int D, int NT_OVERRIDE = 0>
+// FP16 attention stores softmax weights as half for the value product. Subnormal float weights round
+// to zero in half and cannot affect a row's normalization, which includes the weight of its maximum.
+template <bool Split>
+__device__ __forceinline__ float flash_exp2(float x) {
+  if constexpr (Split) {
+    return exp2f(x);
+  } else {
+    float result;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(result) : "f"(x));
+    return result;
+  }
+}
+
+template <typename T, int W, int MINB, int D, int NT_OVERRIDE = 0, bool FullSourceTiles = false>
 __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, const T* v, int P, int S, int q_row,
                                                         int k_row, int v_row, int o_row, T* out) {
   constexpr bool kSplit = std::is_same<T, float>::value;
@@ -1107,7 +1115,7 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
     #pragma unroll
     for (int j = 0; j < LOADS; ++j) {
       const int e = tid + j * THREADS, t = s0 + e / ROW, c = (e % ROW) * VL;
-      const bool ok = (TOTAL % THREADS == 0 || e < TOTAL) && t < S;
+      const bool ok = (TOTAL % THREADS == 0 || e < TOTAL) && (FullSourceTiles || t < S);
       kr[j] = ok ? *reinterpret_cast<const uint4*>(k + static_cast<long long>(t) * k_row + c) : make_uint4(0, 0, 0, 0);
       vr[j] = ok ? *reinterpret_cast<const uint4*>(v + static_cast<long long>(t) * v_row + c) : make_uint4(0, 0, 0, 0);
     }
@@ -1169,7 +1177,7 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
         }
       }
     }
-    if (s0 + KT > S) {
+    if (!FullSourceTiles && s0 + KT > S) {
       #pragma unroll
       for (int nt = 0; nt < NT; ++nt)
         #pragma unroll
@@ -1187,7 +1195,7 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
       const float t = fmaxf(top[r], m);
       if (t > top[r]) {
         if (step > 0) {
-          const float shrink = exp2f((top[r] - t) * kScale);
+          const float shrink = flash_exp2<kSplit>((top[r] - t) * kScale);
           sum[r] *= shrink;
           #pragma unroll
           for (int dt = 0; dt < DK; ++dt) o[dt][2 * r] *= shrink, o[dt][2 * r + 1] *= shrink;
@@ -1206,8 +1214,8 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
         p0 = exp2f((c[nt][0] - top[0]) * kScale), p1 = exp2f((c[nt][1] - top[0]) * kScale);
         p2 = exp2f((c[nt][2] - top[1]) * kScale), p3 = exp2f((c[nt][3] - top[1]) * kScale);
       } else {
-        p0 = exp2f(fmaf(c[nt][0], kScale, top_s0)), p1 = exp2f(fmaf(c[nt][1], kScale, top_s0));
-        p2 = exp2f(fmaf(c[nt][2], kScale, top_s1)), p3 = exp2f(fmaf(c[nt][3], kScale, top_s1));
+        p0 = flash_exp2<false>(fmaf(c[nt][0], kScale, top_s0)), p1 = flash_exp2<false>(fmaf(c[nt][1], kScale, top_s0));
+        p2 = flash_exp2<false>(fmaf(c[nt][2], kScale, top_s1)), p3 = flash_exp2<false>(fmaf(c[nt][3], kScale, top_s1));
       }
       sum[0] += p0 + p1, sum[1] += p2 + p3;
       unsigned a[TERMS][2];
@@ -2044,19 +2052,14 @@ __global__ void k_sample_vec(const R* x, const float* pts, int h, int w, int c, 
 // When more than 512 cells lie above -1 (often thousands), the 512th largest y is located with three
 // passes of a 256-bin histogram, each within the bin the previous one chose: that pins it to a cell of
 // width 2^-24, and the cells that share it with the 512th stand in as `extra` copies of their largest y.
-// The y that count (at most 512) are then gathered into shared memory, where Newton's method reads them.
+// Rows with at most 512 candidates finish gathering in one pass. On overflow, find the cutoff and
+// replace the partial list.
 // Every lane ends a butterfly reduction with the same value, so the loops branch alike on all lanes.
 constexpr int kReadoutList = 512;
 
-// Histogram bin of y in (-1, 0] at level 0, 1, 2: successive base-256 digits of (y + 1) * 256.
+// Histogram bins of y in (-1, 0]: the three bytes of its 24-bit fixed-point key.
 __device__ __forceinline__ int readout_key(float y) {
-  float f = (y + 1.0f) * 256.0f;
-  const int b0 = min(255, static_cast<int>(f));
-  f = (f - static_cast<float>(b0)) * 256.0f;
-  const int b1 = min(255, static_cast<int>(f));
-  f = (f - static_cast<float>(b1)) * 256.0f;
-  const int b2 = min(255, static_cast<int>(f));
-  return (b0 << 16) | (b1 << 8) | b2;
+  return min(0xffffff, static_cast<int>((y + 1.0f) * 0x1p24f));
 }
 
 __global__ void k_readout(const float* logits, int N, int h, int w, float* coarse, float* mass) {
@@ -2078,14 +2081,34 @@ __global__ void k_readout(const float* logits, int N, int h, int w, float* coars
   const float top = warp_max(best);
   const int arg = warp_min(best == top ? at : P);
 
-  // Locate the 512th largest y when needed: `cell` is its key (the y with a larger key count in full),
-  // `above` how many have a larger key.
-  int count = 0;
-  for (int s = lane; s < P; s += 32) count += (row[s] - top) * 0.5f > -1.0f;
-  count = warp_sum(count);
-  int cell = -1, above = 0;
-  if (count > kReadoutList) {
+  auto gather = [&](int cell, float& tie) {
+    int n = 0;
+    for (int s0 = 0; s0 < P; s0 += 32) {
+      const int s = s0 + lane;
+      const float y = s < P ? (row[s] - top) * 0.5f : -1.0f;
+      bool take = y > -1.0f;
+      if (cell >= 0 && take) {
+        const int k = readout_key(y);
+        if (k == cell) tie = fmaxf(tie, y);
+        take = k > cell;
+      }
+      const unsigned mask = __ballot_sync(0xffffffffu, take);
+      const int count = __popc(mask);
+      if (n + count > kReadoutList) return n + count;
+      if (take) list[n + __popc(mask & ((1u << lane) - 1))] = y;
+      n += count;
+    }
+    return n;
+  };
+
+  float tie = -INFINITY;
+  int n = gather(-1, tie);
+  float cut = -1.0f;
+  int extra = 0;
+  if (n > kReadoutList) {
+    // Locate the 512th largest y: `prefix` is its key, `above` counts the values with larger keys.
     int prefix = 0;
+    int above = 0;
     for (int level = 0; level < 3; ++level) {
       const int shift = 16 - 8 * level;
       for (int b = lane; b < 256; b += 32) hist[b] = 0;
@@ -2125,27 +2148,11 @@ __global__ void k_readout(const float* logits, int N, int h, int w, float* coars
       prefix |= bin << shift, above += more;
       __syncwarp();
     }
-    cell = prefix;
-  }
-  // Gather the y that count, and the largest y of the cell of the 512th.
-  int n = 0;
-  float tie = -INFINITY;
-  for (int s0 = 0; s0 < P; s0 += 32) {
-    const int s = s0 + lane;
-    const float y = s < P ? (row[s] - top) * 0.5f : -1.0f;
-    bool take = y > -1.0f;
-    if (cell >= 0 && take) {
-      const int k = readout_key(y);
-      if (k == cell) tie = fmaxf(tie, y);
-      take = k > cell;
-    }
-    const unsigned mask = __ballot_sync(0xffffffffu, take);
-    if (take) list[n + __popc(mask & ((1u << lane) - 1))] = y;
-    n += __popc(mask);
+    n = gather(prefix, tie);
+    cut = warp_max(tie);
+    extra = kReadoutList - n;
   }
   __syncwarp();
-  const float cut = cell >= 0 ? warp_max(tie) : -1.0f;
-  const int extra = cell >= 0 ? kReadoutList - n : 0;
   float tau = -1.0f;
   for (int it = 0; it < 40; ++it) {
     float a = 0, b = 0;
@@ -2177,6 +2184,35 @@ __global__ void k_readout(const float* logits, int N, int h, int w, float* coars
     }
   coarse[2 * q] = px / total, coarse[2 * q + 1] = py / total;
   mass[q] = inside;
+}
+
+// Refine both coordinates and pack all the head's outputs into a single download.
+template <typename R>
+__global__ void k_refine_correspondence(const float2* coarse, const float* mass, const R* logits,
+                                        const R* matchability, int n, int h, int w, float4* out) {
+  const int i = thread_index();
+  if (i >= n) return;
+  float delta[2];
+  #pragma unroll
+  for (int axis = 0; axis < 2; ++axis) {
+    const R* row = logits + static_cast<size_t>(i) * 36 + axis * 18;
+    float top = ld(row[0]);
+    for (int b = 1; b < 17; ++b) {
+      const float value = ld(row[b]);
+      top = top < value ? value : top;
+    }
+    // Match the host's double-precision sums and separate multiply and add.
+    double sum = 0, expected_bin = 0;
+    for (int b = 0; b < 17; ++b) {
+      const double e = exp(static_cast<double>(ld(row[b]) - top));
+      sum += e;
+      expected_bin += __dmul_rn(e, static_cast<double>(b));
+    }
+    delta[axis] = static_cast<float>((expected_bin / sum / 16.0 - 0.5) * 2.0);
+  }
+  out[i] = make_float4(coarse[i].x + __fdiv_rn(delta[0] * 2, static_cast<float>(w)),
+                       coarse[i].y + __fdiv_rn(delta[1] * 2, static_cast<float>(h)), mass[i],
+                       matchability ? ld(matchability[i]) : 0.0f);
 }
 
 // Network input from 8-bit pixels: bilinear resize to oh x ow of pixel / 255, then (v - mean) / std per
@@ -2225,6 +2261,51 @@ std::string error_text(cudaError_t e) {
 void check(cudaError_t status, const char* what) {
   if (status != cudaSuccess) fail(std::string(what) + ": " + error_text(status));
 }
+// Encode a nonnegative float distance and its index in the same order as the
+// host search: first the distance, then the lowest index on a tie.
+using SparseMinimum = unsigned long long;
+constexpr SparseMinimum kNoSparseNeighbor = 0x7f800000ffffffffULL;
+constexpr int kSparseWarps = 8;
+constexpr int kSparseTile = 512;
+
+__global__ void k_sparse_nearest(const float4* queries, int n_queries, const float4* candidates,
+                                 int n_candidates, SparseMinimum* partial) {
+  __shared__ float4 tile[kSparseTile];
+  const int start = blockIdx.y * kSparseTile;
+  const int count = min(kSparseTile, n_candidates - start);
+  for (int i = threadIdx.x; i < count; i += blockDim.x) tile[i] = candidates[start + i];
+  __syncthreads();
+
+  const int query = blockIdx.x * kSparseWarps + threadIdx.x / 32;
+  if (query >= n_queries) return;
+  const int lane = threadIdx.x % 32;
+  const float4 a = queries[query];
+  SparseMinimum best = kNoSparseNeighbor;
+  for (int i = lane; i < count; i += 32) {
+    const float4 b = tile[i];
+    const float dx = a.x - b.x, dy = a.y - b.y, du = a.z - b.z, dv = a.w - b.w;
+    // Match the host's separate multiplies and additions, including near ties.
+    const float d = __fmul_rn(dx, dx) + __fmul_rn(dy, dy) + __fmul_rn(du, du) + __fmul_rn(dv, dv);
+    if (isfinite(d)) {
+      const SparseMinimum ranked = (static_cast<SparseMinimum>(__float_as_uint(d)) << 32) |
+                                   static_cast<unsigned>(start + i);
+      best = min(best, ranked);
+    }
+  }
+  for (int offset = 16; offset > 0; offset /= 2)
+    best = min(best, __shfl_down_sync(0xffffffffu, best, offset));
+  if (lane == 0) partial[static_cast<size_t>(blockIdx.y) * n_queries + query] = best;
+}
+
+__global__ void k_sparse_nearest_reduce(const SparseMinimum* partial, int n_queries, int tiles, int* nearest) {
+  const int query = blockIdx.x * blockDim.x + threadIdx.x;
+  if (query >= n_queries) return;
+  SparseMinimum best = kNoSparseNeighbor;
+  for (int tile = 0; tile < tiles; ++tile)
+    best = min(best, partial[static_cast<size_t>(tile) * n_queries + query]);
+  nearest[query] = best == kNoSparseNeighbor ? -1 : static_cast<int>(best & 0xffffffffu);
+}
+
 #define JMT_CUDA_CHECK(call) check((call), #call)
 
 // JMT_CUDA_PROFILE: time per operation label (see the top of the file). Every launch is bracketed by two
@@ -2855,12 +2936,18 @@ class CudaOps : public Ops {
       g_profile.tag("attention P %d S %d", P, S);
       // Auto (flash_ == 1): for d=64 FP16, 8 warps x 2 blocks/SM with KT=32 (18 KB smem, 0 spills) is fastest
       // when blocks fill the GPU; for d=64 FP32 and d=96, 8 warps (0 spills) drops to 4 for small P * heads.
-      if (d == 64 && kHalf && flash_ == 1 && ((P + 127) / 128) * heads >= 24) {
-        static const bool init = (prefer_shared(k_flash<R, 8, 2, 64, 4>), true);
-        (void)init;
-        launch_grid(k_flash<R, 8, 2, 64, 4>, dim3((P + 127) / 128, heads), dim3(256), q.template ptr<R>(), k.template ptr<R>(),
-                    v.template ptr<R>(), P, S, q.stride, k.stride, v.stride, q.c, out->template ptr<R>());
-        return out;
+      if constexpr (kHalf) {
+        if (d == 64 && flash_ == 1 && ((P + 127) / 128) * heads >= 24) {
+          constexpr int source_tiles = 4;
+          const auto full = k_flash<R, 8, 2, 64, source_tiles, true>;
+          const auto partial = k_flash<R, 8, 2, 64, source_tiles>;
+          static const bool init = (prefer_shared(full), prefer_shared(partial), true);
+          (void)init;
+          const auto kernel = S > 0 && S % (8 * source_tiles) == 0 ? full : partial;
+          launch_grid(kernel, dim3((P + 127) / 128, heads), dim3(256), q.template ptr<R>(), k.template ptr<R>(),
+                      v.template ptr<R>(), P, S, q.stride, k.stride, v.stride, q.c, out->template ptr<R>());
+          return out;
+        }
       }
       int wq;
       if (flash_ == 4 || flash_ == 8 || flash_ == 16) {
@@ -3048,6 +3135,37 @@ class CudaOps : public Ops {
 
   bool has_device_readout() const override { return readout_device_; }
 
+  void sparse_nearest(const std::vector<PointPair>& a, const std::vector<PointPair>& b,
+                      std::vector<int>& best0, std::vector<int>& best1) override {
+    if (a.empty() || b.empty()) {
+      best0.assign(a.size(), -1);
+      best1.assign(b.size(), -1);
+      return;
+    }
+    JMT_CUDA_CHECK(cudaSetDevice(pool_->device()));
+    static_assert(sizeof(PointPair) == sizeof(float4));
+    const int n0 = static_cast<int>(a.size()), n1 = static_cast<int>(b.size());
+    const int tiles0 = (n0 - 1) / kSparseTile + 1, tiles1 = (n1 - 1) / kSparseTile + 1;
+    Buffer a_device(pool_, a.size() * sizeof(PointPair)), b_device(pool_, b.size() * sizeof(PointPair));
+    a_device.upload(a.data(), a.size() * sizeof(PointPair));
+    b_device.upload(b.data(), b.size() * sizeof(PointPair));
+    Buffer partial(pool_, std::max(a.size() * tiles1, b.size() * tiles0) * sizeof(SparseMinimum));
+    Buffer nearest(pool_, (a.size() + b.size()) * sizeof(int));
+    auto search = [&](const Buffer& query, int n_queries, const Buffer& candidates, int n_candidates, int tiles,
+                      int* result) {
+      g_profile.tag("sparse nearest %d x %d", n_queries, n_candidates);
+      launch_grid(k_sparse_nearest, dim3((n_queries - 1) / kSparseWarps + 1, tiles), dim3(kSparseWarps * 32),
+                  query.as<float4>(), n_queries, candidates.as<float4>(), n_candidates, partial.as<SparseMinimum>());
+      launch(k_sparse_nearest_reduce, n_queries, partial.as<SparseMinimum>(), n_queries, tiles, result);
+    };
+    search(a_device, n0, b_device, n1, tiles1, nearest.as<int>());
+    search(b_device, n1, a_device, n0, tiles0, nearest.as<int>() + n0);
+    std::vector<int> indices(a.size() + b.size());
+    nearest.download(indices.data(), indices.size() * sizeof(int));
+    best0.assign(indices.begin(), indices.begin() + n0);
+    best1.assign(indices.begin() + n0, indices.end());
+  }
+
   void readout_device(const TensorPtr& queryp, const TensorPtr& searchp, float temperature, TensorPtr* coarse,
                       TensorPtr* mass) override {
     const TensorPtr qc = ensure_contiguous(queryp), sc = ensure_contiguous(searchp);
@@ -3084,6 +3202,19 @@ class CudaOps : public Ops {
       launch(k_sample<R>, static_cast<long long>(n) * x.c, x.template ptr<R>(), pts.template ptr<float>(), x.h, x.w, x.c, n,
              out->template ptr<R>());
     }
+    return out;
+  }
+
+  TensorPtr refine_correspondence(const TensorPtr& coarse, const TensorPtr& mass, const TensorPtr& logits,
+                                  const TensorPtr& matchability, int h, int w) override {
+    const int n = coarse->n();
+    auto out = std::make_shared<CudaTensor>(pool_, 1, n, 4, false);
+    g_profile.tag("refine correspondence n %d", n);
+    const auto& positions = static_cast<const CudaTensor&>(*coarse);
+    const auto& probabilities = static_cast<const CudaTensor&>(*mass);
+    launch(k_refine_correspondence<R>, n, positions.ptr<float2>(), probabilities.ptr<float>(),
+           dev(logits).template ptr<R>(), matchability ? dev(matchability).template ptr<R>() : nullptr, n, h, w,
+           out->template ptr<float4>());
     return out;
   }
 

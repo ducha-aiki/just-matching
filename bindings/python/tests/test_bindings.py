@@ -233,6 +233,22 @@ def test_flexglue(backend):
     xy = rng.uniform([20, 20], [300, 220], size=(200, 2)).astype(np.float32)
     r = m.match(a, b, xy, xy - [16, 12])
     assert r.a_in_b.shape == (200, 2) and r.conf_a.shape == (200,) and 0 <= r.covisibility <= 1
+    xy_b = np.ascontiguousarray(xy - [16, 12], dtype=np.float32)
+    accept = dict(min_covisibility=r.covisibility / 2)
+    kept = m.match_batch([(a, b, xy, xy_b)], skip_rejected_heads=True, **accept)[0]
+    for field in ("idx", "score", "a_in_b", "b_in_a", "conf_a", "conf_b", "covisibility", "stop_layer"):
+        np.testing.assert_array_equal(getattr(kept, field), getattr(r, field))
+    for decay in (-1.0, 0.0):
+        reject = dict(min_covisibility=1.0, early_stop_decay=decay)
+        original = m.match(a, b, xy, xy_b, **reject)
+        skipped = m.match(a, b, xy, xy_b, skip_rejected_heads=True, **reject)
+        assert skipped.covisibility == original.covisibility < 1
+        assert skipped.stop_layer == original.stop_layer
+        np.testing.assert_array_equal(skipped.idx, original.idx)
+        np.testing.assert_array_equal(skipped.score, original.score)
+        assert np.isnan(skipped.a_in_b).all() and np.isnan(skipped.b_in_a).all()
+        assert np.count_nonzero(skipped.conf_a) == np.count_nonzero(skipped.conf_b) == 0
+        assert np.isfinite(original.a_in_b).all()
     assert 0 < m.covisibility(a, b, level=1) <= 1.0001
     assert 0 <= m.covisibility(a, b, level=2) <= 1
     with pytest.raises(RuntimeError, match="level must be 1 or 2"):
