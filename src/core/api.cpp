@@ -293,7 +293,7 @@ int jmt_match_batch(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs, const jmt_
       }
       const jmt_pair& p = pairs[done];
       jmt_result& r = ctx->results[done];
-      ctx->model->match_read(*queued.front(), &r.result);
+      ctx->model->match_read(*ctx->ops, *queued.front(), &r.result);
       queued.pop_front();
       r.idx.clear(), r.score.clear();
       for (int i = 0; i < p.n_a; ++i)

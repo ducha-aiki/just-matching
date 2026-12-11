@@ -328,7 +328,7 @@ std::shared_ptr<FlexGlue::Pair> FlexGlue::match_queue(Ops& ops, const TensorPtr&
   return pair;
 }
 
-void FlexGlue::match_read(Pair& p, MatchResult* out) const {
+void FlexGlue::match_read(Ops& ops, Pair& p, MatchResult* out) const {
   const MatchOptions& o = p.options;
   const int n0 = p.n[0], n1 = p.n[1];
   const int* n = p.n;
@@ -357,40 +357,23 @@ void FlexGlue::match_read(Pair& p, MatchResult* out) const {
         if (!(k[i][2 * a + c] > 0 && k[i][2 * a + c] < p.resized[i][c])) valid[i][a] = 0;
         if (!(q[i][2 * a + c] > 0 && q[i][2 * a + c] < p.resized[j][c])) valid[i][a] = 0;
       }
-    if (p.covisibility < o.min_covisibility) valid[i].assign(n[i], 0);
-  }
-  // Mutual nearest neighbours on the sum of the two squared transfer errors:
-  // |prediction of a in image 1 - b|^2 + |a - prediction of b in image 0|^2.
-  // SoA arrays for image 1 allow auto-vectorization of the inner loop over b.
-  std::vector<float> k1x(n1), k1y(n1), q1x(n1), q1y(n1);
-  for (int b = 0; b < n1; ++b) {
-    k1x[b] = k[1][2 * b];
-    k1y[b] = k[1][2 * b + 1];
-    q1x[b] = q[1][2 * b];
-    q1y[b] = q[1][2 * b + 1];
-  }
-  std::vector<int> best0(n0, -1), best1(n1, -1);
-  std::vector<float> d1(n1, INFINITY);
-  std::vector<float> row_d(n1);
-  for (int a = 0; a < n0; ++a) {
-    const float q0x = q[0][2 * a], q0y = q[0][2 * a + 1];
-    const float k0x = k[0][2 * a], k0y = k[0][2 * a + 1];
-    for (int b = 0; b < n1; ++b) {
-      const float dx = q0x - k1x[b], dy = q0y - k1y[b];
-      const float ex = k0x - q1x[b], ey = k0y - q1y[b];
-      row_d[b] = dx * dx + dy * dy + ex * ex + ey * ey;
-    }
-    float best = INFINITY;
-    int arg = -1;
-    for (int b = 0; b < n1; ++b) {
-      const float d = row_d[b];
-      if (d < best) best = d, arg = b;
-      if (d < d1[b]) d1[b] = d, best1[b] = a;
-    }
-    best0[a] = arg;
   }
   out->matches0.assign(n0, -1);
   out->scores0.assign(n0, 0.0f);
+  // Keep the predicted points and confidences available even when a pair has no sparse matches.
+  if (p.covisibility < o.min_covisibility || n0 == 0 || n1 == 0) return;
+
+  // Mutual nearest neighbours on the sum of the two squared transfer errors:
+  // |prediction of a in image 1 - b|^2 + |a - prediction of b in image 0|^2.
+  std::vector<Ops::PointPair> pairs0(n0), pairs1(n1);
+  for (int a = 0; a < n0; ++a) {
+    pairs0[a] = {q[0][2 * a], q[0][2 * a + 1], k[0][2 * a], k[0][2 * a + 1]};
+  }
+  for (int b = 0; b < n1; ++b) {
+    pairs1[b] = {k[1][2 * b], k[1][2 * b + 1], q[1][2 * b], q[1][2 * b + 1]};
+  }
+  std::vector<int> best0, best1;
+  ops.sparse_nearest(pairs0, pairs1, best0, best1);
   for (int a = 0; a < n0; ++a) {
     const int b = best0[a];
     if (b < 0 || best1[b] != a || !valid[0][a] || !valid[1][b]) continue;
@@ -407,7 +390,7 @@ void FlexGlue::match_read(Pair& p, MatchResult* out) const {
 void FlexGlue::match(Ops& ops, const TensorPtr& f0, const float* xy0, int n0, float w0, float h0, const TensorPtr& f1,
                      const float* xy1, int n1, float w1, float h1, const MatchOptions& o, MatchResult* out,
                      const Trace& trace) const {
-  match_read(*match_queue(ops, f0, xy0, n0, w0, h0, f1, xy1, n1, w1, h1, o, trace), out);
+  match_read(ops, *match_queue(ops, f0, xy0, n0, w0, h0, f1, xy1, n1, w1, h1, o, trace), out);
 }
 
 // ---------------------------------------------------------------- covisibility, levels 1 and 2

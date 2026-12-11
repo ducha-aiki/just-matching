@@ -2225,6 +2225,51 @@ std::string error_text(cudaError_t e) {
 void check(cudaError_t status, const char* what) {
   if (status != cudaSuccess) fail(std::string(what) + ": " + error_text(status));
 }
+// Encode a nonnegative float distance and its index in the same order as the
+// host search: first the distance, then the lowest index on a tie.
+using SparseMinimum = unsigned long long;
+constexpr SparseMinimum kNoSparseNeighbor = 0x7f800000ffffffffULL;
+constexpr int kSparseWarps = 8;
+constexpr int kSparseTile = 512;
+
+__global__ void k_sparse_nearest(const float4* queries, int n_queries, const float4* candidates,
+                                 int n_candidates, SparseMinimum* partial) {
+  __shared__ float4 tile[kSparseTile];
+  const int start = blockIdx.y * kSparseTile;
+  const int count = min(kSparseTile, n_candidates - start);
+  for (int i = threadIdx.x; i < count; i += blockDim.x) tile[i] = candidates[start + i];
+  __syncthreads();
+
+  const int query = blockIdx.x * kSparseWarps + threadIdx.x / 32;
+  if (query >= n_queries) return;
+  const int lane = threadIdx.x % 32;
+  const float4 a = queries[query];
+  SparseMinimum best = kNoSparseNeighbor;
+  for (int i = lane; i < count; i += 32) {
+    const float4 b = tile[i];
+    const float dx = a.x - b.x, dy = a.y - b.y, du = a.z - b.z, dv = a.w - b.w;
+    // Match the host's separate multiplies and additions, including near ties.
+    const float d = __fmul_rn(dx, dx) + __fmul_rn(dy, dy) + __fmul_rn(du, du) + __fmul_rn(dv, dv);
+    if (isfinite(d)) {
+      const SparseMinimum ranked = (static_cast<SparseMinimum>(__float_as_uint(d)) << 32) |
+                                   static_cast<unsigned>(start + i);
+      best = min(best, ranked);
+    }
+  }
+  for (int offset = 16; offset > 0; offset /= 2)
+    best = min(best, __shfl_down_sync(0xffffffffu, best, offset));
+  if (lane == 0) partial[static_cast<size_t>(blockIdx.y) * n_queries + query] = best;
+}
+
+__global__ void k_sparse_nearest_reduce(const SparseMinimum* partial, int n_queries, int tiles, int* nearest) {
+  const int query = blockIdx.x * blockDim.x + threadIdx.x;
+  if (query >= n_queries) return;
+  SparseMinimum best = kNoSparseNeighbor;
+  for (int tile = 0; tile < tiles; ++tile)
+    best = min(best, partial[static_cast<size_t>(tile) * n_queries + query]);
+  nearest[query] = best == kNoSparseNeighbor ? -1 : static_cast<int>(best & 0xffffffffu);
+}
+
 #define JMT_CUDA_CHECK(call) check((call), #call)
 
 // JMT_CUDA_PROFILE: time per operation label (see the top of the file). Every launch is bracketed by two
@@ -3047,6 +3092,37 @@ class CudaOps : public Ops {
   }
 
   bool has_device_readout() const override { return readout_device_; }
+
+  void sparse_nearest(const std::vector<PointPair>& a, const std::vector<PointPair>& b,
+                      std::vector<int>& best0, std::vector<int>& best1) override {
+    if (a.empty() || b.empty()) {
+      best0.assign(a.size(), -1);
+      best1.assign(b.size(), -1);
+      return;
+    }
+    JMT_CUDA_CHECK(cudaSetDevice(pool_->device()));
+    static_assert(sizeof(PointPair) == sizeof(float4));
+    const int n0 = static_cast<int>(a.size()), n1 = static_cast<int>(b.size());
+    const int tiles0 = (n0 - 1) / kSparseTile + 1, tiles1 = (n1 - 1) / kSparseTile + 1;
+    Buffer a_device(pool_, a.size() * sizeof(PointPair)), b_device(pool_, b.size() * sizeof(PointPair));
+    a_device.upload(a.data(), a.size() * sizeof(PointPair));
+    b_device.upload(b.data(), b.size() * sizeof(PointPair));
+    Buffer partial(pool_, std::max(a.size() * tiles1, b.size() * tiles0) * sizeof(SparseMinimum));
+    Buffer nearest(pool_, (a.size() + b.size()) * sizeof(int));
+    auto search = [&](const Buffer& query, int n_queries, const Buffer& candidates, int n_candidates, int tiles,
+                      int* result) {
+      g_profile.tag("sparse nearest %d x %d", n_queries, n_candidates);
+      launch_grid(k_sparse_nearest, dim3((n_queries - 1) / kSparseWarps + 1, tiles), dim3(kSparseWarps * 32),
+                  query.as<float4>(), n_queries, candidates.as<float4>(), n_candidates, partial.as<SparseMinimum>());
+      launch(k_sparse_nearest_reduce, n_queries, partial.as<SparseMinimum>(), n_queries, tiles, result);
+    };
+    search(a_device, n0, b_device, n1, tiles1, nearest.as<int>());
+    search(b_device, n1, a_device, n0, tiles0, nearest.as<int>() + n0);
+    std::vector<int> indices(a.size() + b.size());
+    nearest.download(indices.data(), indices.size() * sizeof(int));
+    best0.assign(indices.begin(), indices.begin() + n0);
+    best1.assign(indices.begin() + n0, indices.end());
+  }
 
   void readout_device(const TensorPtr& queryp, const TensorPtr& searchp, float temperature, TensorPtr* coarse,
                       TensorPtr* mass) override {

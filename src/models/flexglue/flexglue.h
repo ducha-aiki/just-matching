@@ -51,12 +51,12 @@ class FlexGlue {
   // A pair whose work is queued on the backend and not read back yet.
   struct Pair;
   // match in two steps, so the work of several pairs can be queued before any result is waited for:
-  // match_queue issues every operation of a pair, match_read reads the results and does the host part
-  // (offsets, mutual nearest neighbours). With early stop on, match_queue itself reads a score per layer.
+  // match_queue issues the network operations. match_read decodes the offsets and assigns sparse matches.
+  // With early stop on, match_queue itself reads a score per layer.
   std::shared_ptr<Pair> match_queue(Ops& ops, const TensorPtr& f0, const float* xy0, int n0, float w0, float h0,
                                     const TensorPtr& f1, const float* xy1, int n1, float w1, float h1,
                                     const MatchOptions& options, const Trace& trace = nullptr) const;
-  void match_read(Pair& pair, MatchResult* out) const;
+  void match_read(Ops& ops, Pair& pair, MatchResult* out) const;
 
   // xy0: n0 keypoints of image 0 (x, y), (w0, h0) its size in pixels; likewise for image 1.
   void match(Ops& ops, const TensorPtr& f0, const float* xy0, int n0, float w0, float h0, const TensorPtr& f1,

@@ -98,6 +98,29 @@ int main(int argc, char** argv) {
     if (!gpu) throw std::runtime_error("this build has no " + backend + " backend");
     std::unique_ptr<jmt::Ops> cpu = jmt::make_cpu_ops(0);
     Random rnd;
+    if (kind == "cuda") {
+      using PointPair = jmt::Ops::PointPair;
+      std::vector<PointPair> a(1035), b(541);
+      for (auto& p : a)
+        for (float& v : p) v = 768 * rnd.next();
+      for (auto& p : b)
+        for (float& v : p) v = 768 * rnd.next();
+      // The equal minima land in different CUDA tiles, and the unmatched
+      // rows must keep their sentinel indices in both directions.
+      a[1024] = a[512] = b[512] = b[0] = a[0];
+      a[1][0] = NAN;
+      b[1][0] = INFINITY;
+      for (bool empty : {false, true}) {
+        const std::vector<PointPair> no_points;
+        const auto& rhs = empty ? no_points : b;
+        std::vector<int> want0, want1, got0, got1;
+        cpu->sparse_nearest(a, rhs, want0, want1);
+        gpu->sparse_nearest(a, rhs, got0, got1);
+        const bool ok = got0 == want0 && got1 == want1;
+        std::printf("sparse nearest (%s): %s\n", empty ? "empty" : "asymmetric with ties", ok ? "ok" : "FAIL");
+        g_failed += !ok;
+      }
+    }
     // The same tensor on both backends.
     auto both = [&](int h, int w, int c, float scale) {
       std::vector<float> v = rnd.values(static_cast<size_t>(h) * w * c, scale);

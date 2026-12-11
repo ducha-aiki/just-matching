@@ -4,6 +4,7 @@
 // A list of N vectors is a 1 x N x c tensor. Weights are passed as they are stored in the weights file.
 #pragma once
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -90,6 +91,13 @@ class Ops {
   // (coarse: N x 2 in [-1, 1]) and the probability mass of that window (mass: N).
   virtual void readout(const TensorPtr& query, const TensorPtr& search, float temperature, std::vector<float>* coarse,
                        std::vector<float>* mass) = 0;
+
+  // FlexGlue sparse assignment. Each row joins a point in one image and its corresponding point in
+  // the other image, in the same coordinate order in both arrays. Find both directions' nearest rows
+  // by squared L2 distance. Ties go to the lower index, and a row with no finite distance gets -1.
+  using PointPair = std::array<float, 4>;
+  virtual void sparse_nearest(const std::vector<PointPair>& a, const std::vector<PointPair>& b,
+                              std::vector<int>& best0, std::vector<int>& best1);
 
   // ---- Fused forms. A backend may override them to save passes over memory; the defaults compose the
   // operations above, so the result is the same.
