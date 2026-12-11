@@ -303,6 +303,7 @@ struct FlexGlue::Pair {
   float covisibility = -1;
   TensorPtr covis_logits[2];
   HeadWork head[2];
+  bool head_skipped = false;
 };
 
 std::shared_ptr<FlexGlue::Pair> FlexGlue::match_queue(Ops& ops, const TensorPtr& f0, const float* xy0, int n0, float w0,
@@ -315,6 +316,13 @@ std::shared_ptr<FlexGlue::Pair> FlexGlue::match_queue(Ops& ops, const TensorPtr&
   p.layer = t.layer, p.covisibility = t.covisibility;
   p.covis_logits[0] = t.covis_logits[0], p.covis_logits[1] = t.covis_logits[1];
   p.n[0] = n0, p.n[1] = n1;
+  if (o.skip_rejected_heads && o.min_covisibility > 0) {
+    if (p.covisibility < 0) p.covisibility = covisibility_read(p.covis_logits);
+    if (p.covisibility < o.min_covisibility) {
+      p.head_skipped = true;
+      return pair;
+    }
+  }
   p.size[0][0] = w0, p.size[0][1] = h0, p.size[1][0] = w1, p.size[1][1] = h1;
   p.resized[0][0] = 8.0f * f0->w, p.resized[0][1] = 8.0f * f0->h, p.resized[1][0] = 8.0f * f1->w, p.resized[1][1] = 8.0f * f1->h;
   p.xy[0].assign(xy0, xy0 + static_cast<size_t>(n0) * 2), p.xy[1].assign(xy1, xy1 + static_cast<size_t>(n1) * 2);
@@ -335,6 +343,15 @@ void FlexGlue::match_read(Ops& ops, Pair& p, MatchResult* out) const {
   if (p.covisibility < 0) p.covisibility = covisibility_read(p.covis_logits);
   out->covisibility = p.covisibility;
   out->stop_layer = p.layer;
+  out->matches0.assign(n0, -1);
+  out->scores0.assign(n0, 0.0f);
+  if (p.head_skipped) {
+    out->p2d0_i1.assign(static_cast<size_t>(n0) * 2, NAN);
+    out->p2d1_i0.assign(static_cast<size_t>(n1) * 2, NAN);
+    out->confidence0.assign(n0, 0.0f);
+    out->confidence1.assign(n1, 0.0f);
+    return;
+  }
   std::vector<float>* pred[2] = {&out->p2d0_i1, &out->p2d1_i0};
   std::vector<float>* conf[2] = {&out->confidence0, &out->confidence1};
   // k: keypoints, q: predicted points (q[0] lives in image 1), both in pixels of the network input.
@@ -358,8 +375,6 @@ void FlexGlue::match_read(Ops& ops, Pair& p, MatchResult* out) const {
         if (!(q[i][2 * a + c] > 0 && q[i][2 * a + c] < p.resized[j][c])) valid[i][a] = 0;
       }
   }
-  out->matches0.assign(n0, -1);
-  out->scores0.assign(n0, 0.0f);
   // Keep the predicted points and confidences available even when a pair has no sparse matches.
   if (p.covisibility < o.min_covisibility || n0 == 0 || n1 == 0) return;
 

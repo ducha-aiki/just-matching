@@ -252,7 +252,8 @@ jmt_features* jmt_describe_keypoints(jmt_ctx* ctx, int width, int height, const 
 
 void jmt_features_free(jmt_features* features) { delete features; }
 
-int jmt_match_batch(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs, const jmt_match_options* options, jmt_matches* matches) {
+static int match_batch(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs, const jmt_match_options* options,
+                       jmt_matches* matches, bool skip_rejected_heads) {
   try {
     if (!ctx || n_pairs < 0 || (n_pairs && (!pairs || !matches))) throw std::runtime_error("bad argument");
     for (int i = 0; i < n_pairs; ++i) {
@@ -278,7 +279,8 @@ int jmt_match_batch(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs, const jmt_
     }
     for (int i = 0; i < n_pairs; ++i)
       if (!pairs[i].a->tensor || !pairs[i].b->tensor) throw std::runtime_error("features not made by jmt_describe");
-    const jmt::MatchOptions o = to_options(options);
+    jmt::MatchOptions o = to_options(options);
+    o.skip_rejected_heads = skip_rejected_heads;
     std::deque<std::shared_ptr<jmt::FlexGlue::Pair>> queued;
     for (int next = 0, done = 0; done < n_pairs; ++done) {
       // Keep the device busy: queue the pairs ahead before waiting for this one.
@@ -316,6 +318,16 @@ int jmt_match_batch(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs, const jmt_
     g_error = e.what();
     return -1;
   }
+}
+
+int jmt_match_batch(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs, const jmt_match_options* options,
+                    jmt_matches* matches) {
+  return match_batch(ctx, pairs, n_pairs, options, matches, false);
+}
+
+int jmt_match_batch_skip_rejected_heads(jmt_ctx* ctx, const jmt_pair* pairs, int n_pairs,
+                                        const jmt_match_options* options, jmt_matches* matches) {
+  return match_batch(ctx, pairs, n_pairs, options, matches, true);
 }
 
 int jmt_match(jmt_ctx* ctx, const jmt_features* a, const float* xy_a, int n_a, const jmt_features* b,

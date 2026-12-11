@@ -141,6 +141,7 @@ struct MatchOptions {
   std::optional<int> n_layers;
   std::optional<float> filter_threshold, max_distance_px, min_covisibility, early_stop_decay, depth_confidence,
       width_confidence;
+  bool skip_rejected_heads;
   jmt_match_options get() const {
     jmt_match_options o;
     jmt_match_options_default(&o);
@@ -184,7 +185,8 @@ std::vector<Matches> match_pairs(Matcher& m, const std::vector<std::tuple<Featur
                   std::get<1>(fs[i])->f, xb.data(), static_cast<int>(xb.size() / 2)};
     }
     std::vector<jmt_matches> out(fs.size());
-    if (jmt_match_batch(m.ctx, pairs.data(), static_cast<int>(pairs.size()), &o, out.data()) != 0) fail("match");
+    const auto match = options.skip_rejected_heads ? jmt_match_batch_skip_rejected_heads : jmt_match_batch;
+    if (match(m.ctx, pairs.data(), static_cast<int>(pairs.size()), &o, out.data()) != 0) fail("match");
     data.reserve(out.size());
     for (const auto& r : out) data.emplace_back(r);
   }
@@ -197,17 +199,17 @@ std::vector<Matches> match_pairs(Matcher& m, const std::vector<std::tuple<Featur
 #define JMT_OPTION_ARGS                                                                                         \
   nb::kw_only(), "n_layers"_a = nb::none(), "filter_threshold"_a = nb::none(), "max_distance_px"_a = nb::none(), \
       "min_covisibility"_a = nb::none(), "early_stop_decay"_a = nb::none(), "depth_confidence"_a = nb::none(),   \
-      "width_confidence"_a = nb::none()
+      "width_confidence"_a = nb::none(), "skip_rejected_heads"_a = false
 
 #define JMT_OPTION_PARAMS                                                                                        \
   std::optional<int> n_layers, std::optional<float> filter_threshold, std::optional<float> max_distance_px,      \
       std::optional<float> min_covisibility, std::optional<float> early_stop_decay,                              \
-      std::optional<float> depth_confidence, std::optional<float> width_confidence
+      std::optional<float> depth_confidence, std::optional<float> width_confidence, bool skip_rejected_heads
 
 #define JMT_OPTIONS                                                                                              \
   MatchOptions {                                                                                                 \
     n_layers, filter_threshold, max_distance_px, min_covisibility, early_stop_decay, depth_confidence,           \
-        width_confidence                                                                                         \
+        width_confidence, skip_rejected_heads                                                                    \
   }
 
 const char* kOptionsDoc = R"(
@@ -221,7 +223,9 @@ Options, each left at the library's default when not given:
   depth_confidence  LightGlue: stop when this share of keypoints is confident (default: the model's own, 0.95,
                     lightglue-xfeat off; <= 0 off)
   width_confidence  LightGlue: drop confident unmatchable keypoints (default: the model's own, 0.99,
-                    lightglue-xfeat 0.95; <= 0 off))";
+                    lightglue-xfeat 0.95; <= 0 off)
+  skip_rejected_heads  FlexGlue: skip the correspondence head below min_covisibility (default False);
+                       rejected pairs have NaN predicted points and zero confidences.)";
 
 }  // namespace
 

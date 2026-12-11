@@ -22,6 +22,7 @@ struct MatchOptions {
   float max_distance_px = 3.0f;    // maximum mean transfer error, in pixels of the network input; <= 0: off
   float min_covisibility = 0.0f;   // pairs scoring below it get no matches
   float early_stop_decay = -1.0f;  // in [0, 1): stop early on non-covisible pairs; < 0: off
+  bool skip_rejected_heads = false;
 };
 
 struct MatchResult {
