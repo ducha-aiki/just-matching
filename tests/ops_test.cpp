@@ -207,7 +207,8 @@ int main(int argc, char** argv) {
       std::vector<float> cs = rnd.values(static_cast<size_t>(n) * pairs, 1.0f), sn = rnd.values(cs.size(), 1.0f);
       check("rotary", cpu->rotary(a, cs, sn, heads), gpu->rotary(b, cs, sn, heads));
     }
-    for (auto ps : {std::make_pair(1, 1), std::make_pair(37, 53), std::make_pair(200, 131), std::make_pair(1024, 1024)}) {
+    for (auto ps : {std::make_pair(1, 1), std::make_pair(37, 53), std::make_pair(200, 131), std::make_pair(1024, 1024),
+                    std::make_pair(1025, 1035)}) {
       const int heads = 8;
       auto [qa, qb] = both(1, ps.first, heads * 64, 3.0f);
       auto [ka, kb] = both(1, ps.second, heads * 64, 3.0f);

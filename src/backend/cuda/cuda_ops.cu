@@ -1063,7 +1063,20 @@ k_gemm_split(const float* __restrict__ x, const void* __restrict__ w_raw, long l
     }
   }
 }
-template <typename T, int W, int MINB, int D, int NT_OVERRIDE = 0>
+// FP16 attention stores softmax weights as half for the value product. Subnormal float weights round
+// to zero in half and cannot affect a row's normalization, which includes the weight of its maximum.
+template <bool Split>
+__device__ __forceinline__ float flash_exp2(float x) {
+  if constexpr (Split) {
+    return exp2f(x);
+  } else {
+    float result;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(result) : "f"(x));
+    return result;
+  }
+}
+
+template <typename T, int W, int MINB, int D, int NT_OVERRIDE = 0, bool FullSourceTiles = false>
 __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, const T* v, int P, int S, int q_row,
                                                         int k_row, int v_row, int o_row, T* out) {
   constexpr bool kSplit = std::is_same<T, float>::value;
@@ -1102,7 +1115,7 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
     #pragma unroll
     for (int j = 0; j < LOADS; ++j) {
       const int e = tid + j * THREADS, t = s0 + e / ROW, c = (e % ROW) * VL;
-      const bool ok = (TOTAL % THREADS == 0 || e < TOTAL) && t < S;
+      const bool ok = (TOTAL % THREADS == 0 || e < TOTAL) && (FullSourceTiles || t < S);
       kr[j] = ok ? *reinterpret_cast<const uint4*>(k + static_cast<long long>(t) * k_row + c) : make_uint4(0, 0, 0, 0);
       vr[j] = ok ? *reinterpret_cast<const uint4*>(v + static_cast<long long>(t) * v_row + c) : make_uint4(0, 0, 0, 0);
     }
@@ -1164,7 +1177,7 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
         }
       }
     }
-    if (s0 + KT > S) {
+    if (!FullSourceTiles && s0 + KT > S) {
       #pragma unroll
       for (int nt = 0; nt < NT; ++nt)
         #pragma unroll
@@ -1182,7 +1195,7 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
       const float t = fmaxf(top[r], m);
       if (t > top[r]) {
         if (step > 0) {
-          const float shrink = exp2f((top[r] - t) * kScale);
+          const float shrink = flash_exp2<kSplit>((top[r] - t) * kScale);
           sum[r] *= shrink;
           #pragma unroll
           for (int dt = 0; dt < DK; ++dt) o[dt][2 * r] *= shrink, o[dt][2 * r + 1] *= shrink;
@@ -1201,8 +1214,8 @@ __global__ void __launch_bounds__(W * 32, MINB) k_flash(const T* q, const T* k, 
         p0 = exp2f((c[nt][0] - top[0]) * kScale), p1 = exp2f((c[nt][1] - top[0]) * kScale);
         p2 = exp2f((c[nt][2] - top[1]) * kScale), p3 = exp2f((c[nt][3] - top[1]) * kScale);
       } else {
-        p0 = exp2f(fmaf(c[nt][0], kScale, top_s0)), p1 = exp2f(fmaf(c[nt][1], kScale, top_s0));
-        p2 = exp2f(fmaf(c[nt][2], kScale, top_s1)), p3 = exp2f(fmaf(c[nt][3], kScale, top_s1));
+        p0 = flash_exp2<false>(fmaf(c[nt][0], kScale, top_s0)), p1 = flash_exp2<false>(fmaf(c[nt][1], kScale, top_s0));
+        p2 = flash_exp2<false>(fmaf(c[nt][2], kScale, top_s1)), p3 = flash_exp2<false>(fmaf(c[nt][3], kScale, top_s1));
       }
       sum[0] += p0 + p1, sum[1] += p2 + p3;
       unsigned a[TERMS][2];
@@ -2923,12 +2936,18 @@ class CudaOps : public Ops {
       g_profile.tag("attention P %d S %d", P, S);
       // Auto (flash_ == 1): for d=64 FP16, 8 warps x 2 blocks/SM with KT=32 (18 KB smem, 0 spills) is fastest
       // when blocks fill the GPU; for d=64 FP32 and d=96, 8 warps (0 spills) drops to 4 for small P * heads.
-      if (d == 64 && kHalf && flash_ == 1 && ((P + 127) / 128) * heads >= 24) {
-        static const bool init = (prefer_shared(k_flash<R, 8, 2, 64, 4>), true);
-        (void)init;
-        launch_grid(k_flash<R, 8, 2, 64, 4>, dim3((P + 127) / 128, heads), dim3(256), q.template ptr<R>(), k.template ptr<R>(),
-                    v.template ptr<R>(), P, S, q.stride, k.stride, v.stride, q.c, out->template ptr<R>());
-        return out;
+      if constexpr (kHalf) {
+        if (d == 64 && flash_ == 1 && ((P + 127) / 128) * heads >= 24) {
+          constexpr int source_tiles = 4;
+          const auto full = k_flash<R, 8, 2, 64, source_tiles, true>;
+          const auto partial = k_flash<R, 8, 2, 64, source_tiles>;
+          static const bool init = (prefer_shared(full), prefer_shared(partial), true);
+          (void)init;
+          const auto kernel = S > 0 && S % (8 * source_tiles) == 0 ? full : partial;
+          launch_grid(kernel, dim3((P + 127) / 128, heads), dim3(256), q.template ptr<R>(), k.template ptr<R>(),
+                      v.template ptr<R>(), P, S, q.stride, k.stride, v.stride, q.c, out->template ptr<R>());
+          return out;
+        }
       }
       int wq;
       if (flash_ == 4 || flash_ == 8 || flash_ == 16) {
