@@ -143,6 +143,11 @@ class Ops {
                               TensorPtr* /*coarse*/, TensorPtr* /*mass*/) {}
   // As sample, with the points taken from a tensor (1 x n x 2) made by readout_device.
   virtual TensorPtr sample_at(const TensorPtr& /*x*/, const TensorPtr& /*pts*/) { return nullptr; }
+  // Optionally refine FlexGlue's coarse positions using 17 offset bins per axis (18 logits per axis,
+  // with the last logit ignored). Returns float32 rows of (x, y, mass, matchability logit).
+  virtual TensorPtr refine_correspondence(const TensorPtr& /*coarse*/, const TensorPtr& /*mass*/,
+                                          const TensorPtr& /*logits*/, const TensorPtr& /*matchability*/,
+                                          int /*h*/, int /*w*/) { return nullptr; }
 
   // Device buffers created so far (0 when the backend does not count them). Tests use it to check that a
   // second pair of the same size allocates nothing.

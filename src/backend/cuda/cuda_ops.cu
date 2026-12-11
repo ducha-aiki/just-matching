@@ -106,11 +106,6 @@ __device__ __forceinline__ float warp_sum(float v) {
   for (int s = 16; s > 0; s >>= 1) v += __shfl_xor_sync(0xffffffffu, v, s);
   return v;
 }
-__device__ __forceinline__ int warp_sum(int v) {
-  #pragma unroll
-  for (int s = 16; s > 0; s >>= 1) v += __shfl_xor_sync(0xffffffffu, v, s);
-  return v;
-}
 __device__ __forceinline__ float warp_max(float v) {
   #pragma unroll
   for (int s = 16; s > 0; s >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, s));
@@ -2044,19 +2039,14 @@ __global__ void k_sample_vec(const R* x, const float* pts, int h, int w, int c, 
 // When more than 512 cells lie above -1 (often thousands), the 512th largest y is located with three
 // passes of a 256-bin histogram, each within the bin the previous one chose: that pins it to a cell of
 // width 2^-24, and the cells that share it with the 512th stand in as `extra` copies of their largest y.
-// The y that count (at most 512) are then gathered into shared memory, where Newton's method reads them.
+// Rows with at most 512 candidates finish gathering in one pass. On overflow, find the cutoff and
+// replace the partial list.
 // Every lane ends a butterfly reduction with the same value, so the loops branch alike on all lanes.
 constexpr int kReadoutList = 512;
 
-// Histogram bin of y in (-1, 0] at level 0, 1, 2: successive base-256 digits of (y + 1) * 256.
+// Histogram bins of y in (-1, 0]: the three bytes of its 24-bit fixed-point key.
 __device__ __forceinline__ int readout_key(float y) {
-  float f = (y + 1.0f) * 256.0f;
-  const int b0 = min(255, static_cast<int>(f));
-  f = (f - static_cast<float>(b0)) * 256.0f;
-  const int b1 = min(255, static_cast<int>(f));
-  f = (f - static_cast<float>(b1)) * 256.0f;
-  const int b2 = min(255, static_cast<int>(f));
-  return (b0 << 16) | (b1 << 8) | b2;
+  return min(0xffffff, static_cast<int>((y + 1.0f) * 0x1p24f));
 }
 
 __global__ void k_readout(const float* logits, int N, int h, int w, float* coarse, float* mass) {
@@ -2078,14 +2068,34 @@ __global__ void k_readout(const float* logits, int N, int h, int w, float* coars
   const float top = warp_max(best);
   const int arg = warp_min(best == top ? at : P);
 
-  // Locate the 512th largest y when needed: `cell` is its key (the y with a larger key count in full),
-  // `above` how many have a larger key.
-  int count = 0;
-  for (int s = lane; s < P; s += 32) count += (row[s] - top) * 0.5f > -1.0f;
-  count = warp_sum(count);
-  int cell = -1, above = 0;
-  if (count > kReadoutList) {
+  auto gather = [&](int cell, float& tie) {
+    int n = 0;
+    for (int s0 = 0; s0 < P; s0 += 32) {
+      const int s = s0 + lane;
+      const float y = s < P ? (row[s] - top) * 0.5f : -1.0f;
+      bool take = y > -1.0f;
+      if (cell >= 0 && take) {
+        const int k = readout_key(y);
+        if (k == cell) tie = fmaxf(tie, y);
+        take = k > cell;
+      }
+      const unsigned mask = __ballot_sync(0xffffffffu, take);
+      const int count = __popc(mask);
+      if (n + count > kReadoutList) return n + count;
+      if (take) list[n + __popc(mask & ((1u << lane) - 1))] = y;
+      n += count;
+    }
+    return n;
+  };
+
+  float tie = -INFINITY;
+  int n = gather(-1, tie);
+  float cut = -1.0f;
+  int extra = 0;
+  if (n > kReadoutList) {
+    // Locate the 512th largest y: `prefix` is its key, `above` counts the values with larger keys.
     int prefix = 0;
+    int above = 0;
     for (int level = 0; level < 3; ++level) {
       const int shift = 16 - 8 * level;
       for (int b = lane; b < 256; b += 32) hist[b] = 0;
@@ -2125,27 +2135,11 @@ __global__ void k_readout(const float* logits, int N, int h, int w, float* coars
       prefix |= bin << shift, above += more;
       __syncwarp();
     }
-    cell = prefix;
-  }
-  // Gather the y that count, and the largest y of the cell of the 512th.
-  int n = 0;
-  float tie = -INFINITY;
-  for (int s0 = 0; s0 < P; s0 += 32) {
-    const int s = s0 + lane;
-    const float y = s < P ? (row[s] - top) * 0.5f : -1.0f;
-    bool take = y > -1.0f;
-    if (cell >= 0 && take) {
-      const int k = readout_key(y);
-      if (k == cell) tie = fmaxf(tie, y);
-      take = k > cell;
-    }
-    const unsigned mask = __ballot_sync(0xffffffffu, take);
-    if (take) list[n + __popc(mask & ((1u << lane) - 1))] = y;
-    n += __popc(mask);
+    n = gather(prefix, tie);
+    cut = warp_max(tie);
+    extra = kReadoutList - n;
   }
   __syncwarp();
-  const float cut = cell >= 0 ? warp_max(tie) : -1.0f;
-  const int extra = cell >= 0 ? kReadoutList - n : 0;
   float tau = -1.0f;
   for (int it = 0; it < 40; ++it) {
     float a = 0, b = 0;
@@ -2177,6 +2171,35 @@ __global__ void k_readout(const float* logits, int N, int h, int w, float* coars
     }
   coarse[2 * q] = px / total, coarse[2 * q + 1] = py / total;
   mass[q] = inside;
+}
+
+// Refine both coordinates and pack all the head's outputs into a single download.
+template <typename R>
+__global__ void k_refine_correspondence(const float2* coarse, const float* mass, const R* logits,
+                                        const R* matchability, int n, int h, int w, float4* out) {
+  const int i = thread_index();
+  if (i >= n) return;
+  float delta[2];
+  #pragma unroll
+  for (int axis = 0; axis < 2; ++axis) {
+    const R* row = logits + static_cast<size_t>(i) * 36 + axis * 18;
+    float top = ld(row[0]);
+    for (int b = 1; b < 17; ++b) {
+      const float value = ld(row[b]);
+      top = top < value ? value : top;
+    }
+    // Match the host's double-precision sums and separate multiply and add.
+    double sum = 0, expected_bin = 0;
+    for (int b = 0; b < 17; ++b) {
+      const double e = exp(static_cast<double>(ld(row[b]) - top));
+      sum += e;
+      expected_bin += __dmul_rn(e, static_cast<double>(b));
+    }
+    delta[axis] = static_cast<float>((expected_bin / sum / 16.0 - 0.5) * 2.0);
+  }
+  out[i] = make_float4(coarse[i].x + __fdiv_rn(delta[0] * 2, static_cast<float>(w)),
+                       coarse[i].y + __fdiv_rn(delta[1] * 2, static_cast<float>(h)), mass[i],
+                       matchability ? ld(matchability[i]) : 0.0f);
 }
 
 // Network input from 8-bit pixels: bilinear resize to oh x ow of pixel / 255, then (v - mean) / std per
@@ -3160,6 +3183,19 @@ class CudaOps : public Ops {
       launch(k_sample<R>, static_cast<long long>(n) * x.c, x.template ptr<R>(), pts.template ptr<float>(), x.h, x.w, x.c, n,
              out->template ptr<R>());
     }
+    return out;
+  }
+
+  TensorPtr refine_correspondence(const TensorPtr& coarse, const TensorPtr& mass, const TensorPtr& logits,
+                                  const TensorPtr& matchability, int h, int w) override {
+    const int n = coarse->n();
+    auto out = std::make_shared<CudaTensor>(pool_, 1, n, 4, false);
+    g_profile.tag("refine correspondence n %d", n);
+    const auto& positions = static_cast<const CudaTensor&>(*coarse);
+    const auto& probabilities = static_cast<const CudaTensor&>(*mass);
+    launch(k_refine_correspondence<R>, n, positions.ptr<float2>(), probabilities.ptr<float>(),
+           dev(logits).template ptr<R>(), matchability ? dev(matchability).template ptr<R>() : nullptr, n, h, w,
+           out->template ptr<float4>());
     return out;
   }
 

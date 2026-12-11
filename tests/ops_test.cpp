@@ -239,6 +239,30 @@ int main(int argc, char** argv) {
         check("sample_at" + tag, cpu->sample(sa, c0.data(), N), gpu->sample_at(sb, ct));
       }
     }
+    if (kind == "cuda" && gpu->has_device_readout()) {
+      // Equal logits force the top-512 cutoff, including ties in the last histogram bin.
+      const int n = 3, d = 64, h = 20, w = 32;
+      auto [qa, qb] = both(1, n, d, 0.0f);
+      auto [sa, sb] = both(h, w, d, 0.0f);
+      std::vector<float> coarse, mass;
+      cpu->readout(qa, sa, 30.0f, &coarse, &mass);
+      jmt::TensorPtr ct, mt;
+      gpu->readout_device(qb, sb, 30.0f, &ct, &mt);
+      check_vec("readout_device tied coarse", coarse, values(ct));
+      check_vec("readout_device tied mass", mass, values(mt));
+
+      // Concentrate the offsets at opposite ends of the two axes. The last logit of each axis is ignored.
+      std::vector<float> logits(n * 36, -100.0f), matchability{1.0f, -0.5f, 0.0f}, expected;
+      for (int i = 0; i < n; ++i) {
+        logits[i * 36] = logits[i * 36 + 34] = 0.0f;
+        logits[i * 36 + 17] = logits[i * 36 + 35] = 100.0f;
+        expected.insert(expected.end(), {coarse[2 * i] - 2.0f / w, coarse[2 * i + 1] + 2.0f / h, mass[i], matchability[i]});
+      }
+      auto offsets = gpu->upload(logits.data(), 1, n, 36);
+      auto match_logits = gpu->upload(matchability.data(), 1, n, 1);
+      check_vec("refine_correspondence", expected,
+                values(gpu->refine_correspondence(ct, mt, offsets, match_logits, h, w)));
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 1;

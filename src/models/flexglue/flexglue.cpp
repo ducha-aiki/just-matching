@@ -243,8 +243,9 @@ FlexGlue::HeadWork FlexGlue::head_tail(Ops& ops, int layer, int n, const TensorP
   HeadWork work;
   work.n = n, work.h = search->h, work.w = search->w, work.layer = layer;
   const float temperature = w_.get(p + ".temperature").data[0];
+  const bool device_readout = ops.has_device_readout();
   TensorPtr f_match;
-  if (ops.has_device_readout()) {
+  if (device_readout) {
     ops.readout_device(query, search, temperature, &work.coarse_t, &work.mass_t);
     f_match = ops.sample_at(src_j, work.coarse_t);
   } else {
@@ -257,17 +258,37 @@ FlexGlue::HeadWork FlexGlue::head_tail(Ops& ops, int layer, int n, const TensorP
   // Sub-cell offset: a distribution over 17 bin edges spanning +-1 cell per axis; the 18th output is unused.
   TensorPtr x = ops.concat(mlp3(ops, p + ".offset_head.query_encoder", f_query),
                            mlp3(ops, p + ".offset_head.match_encoder", f_match));
-  work.logits = mlp3(ops, p + ".offset_head.head", x);  // (n, 2 * 18)
-  if (layer > 0) work.matchability = lin(ops, p + ".matchability", f_query);
+  TensorPtr logits = mlp3(ops, p + ".offset_head.head", x);  // (n, 2 * 18)
+  TensorPtr matchability = layer > 0 ? lin(ops, p + ".matchability", f_query) : nullptr;
+  if (device_readout) {
+    work.refined_t = ops.refine_correspondence(work.coarse_t, work.mass_t, logits, matchability, work.h, work.w);
+  }
+  if (work.refined_t) {
+    work.coarse_t.reset();
+    work.mass_t.reset();
+  } else {
+    work.logits = std::move(logits);
+    work.matchability = std::move(matchability);
+  }
   return work;
 }
 
 // Reads the head's results back -> predicted points in image j in [-1, 1] and their confidence.
 void FlexGlue::head_read(HeadWork& work, std::vector<float>* refined, std::vector<float>* confidence) const {
   const int n = work.n, h = work.h, w = work.w;
-  refined->assign(static_cast<size_t>(n) * 2, 0.0f);
-  confidence->assign(n, 0.0f);
+  refined->resize(static_cast<size_t>(n) * 2);
+  confidence->resize(n);
   if (n == 0) return;
+  if (work.refined_t) {
+    const std::vector<float> values = read(work.refined_t);
+    for (int i = 0; i < n; ++i) {
+      (*refined)[2 * i] = values[4 * i];
+      (*refined)[2 * i + 1] = values[4 * i + 1];
+      const float m = work.layer > 0 ? 1.0f / (1.0f + std::exp(-values[4 * i + 3])) : 1.0f;
+      (*confidence)[i] = m * values[4 * i + 2];
+    }
+    return;
+  }
   if (work.coarse.empty()) work.coarse = read(work.coarse_t), work.mass = read(work.mass_t);
   const std::vector<float>&coarse = work.coarse, &mass = work.mass;
   std::vector<float> logits = read(work.logits), matchability;

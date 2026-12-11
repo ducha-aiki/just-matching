@@ -89,7 +89,7 @@ class FlexGlue {
   };
   struct HeadWork {
     int n = 0, h = 0, w = 0, layer = 0;
-    TensorPtr coarse_t, mass_t, logits, matchability;
+    TensorPtr coarse_t, mass_t, logits, matchability, refined_t;
     std::vector<float> coarse, mass;
   };
   TensorPtr backbone(Ops& ops, TensorPtr x, const Trace& trace) const;
